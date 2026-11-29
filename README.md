@@ -51,9 +51,9 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 | Enter | view address in register / follow pointer / open mapping |
 | Backspace, b | go back |
 | g | go to an address (see below) |
-| v | toggle hex dump / 8-byte words with pointer annotations |
+| w | toggle hex dump / 8-byte words with pointer annotations |
 | [ ] | previous / next mapping |
-| V | strings view |
+| v, V | strings view |
 | f | floating-point and SIMD registers |
 | c / p | continue / pause (`-s` only) |
 | s | single-step the selected thread (`-s` only) |
@@ -70,12 +70,14 @@ Numbers are always hexadecimal.
 
 `f` shows the selected thread's x87/MMX registers, MXCSR, the XMM, YMM or ZMM
 registers (whichever the system supports) and the AVX-512 mask registers.
-`v` cycles the vector format: hex, f32, f64, i32, bytes. Arrows and PgUp/PgDn
+`w` cycles the vector format: hex, f32, f64, i32, bytes. `v` goes to the
+strings view. Arrows and PgUp/PgDn
 scroll, `t` changes thread, and `f`, `b` or Esc go back.
 
 ## Strings view
 
-`V` scans all readable memory and lists the strings found, with address,
+psychic starts in this view; `v` or `V` switches between it and the registers
+and memory view. It lists the strings found in readable memory, with address,
 region and encoding. The selected string is shown in full underneath.
 
 | Key | Action |
@@ -87,7 +89,7 @@ region and encoding. The selected string is shown in full underneath.
 | + / - | change the minimum length (default 4, lowest 3) |
 | Enter | show the string in the memory view |
 | r | rescan |
-| V, b, Esc | back (Esc clears a search first) |
+| v, V, b, Esc | registers and memory view (Esc clears a search first) |
 
 It finds ASCII and UTF-8, plus UTF-16LE limited to ASCII characters. Strings
 are split at line breaks and every 4095 bytes. Other encodings, including

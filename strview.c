@@ -320,7 +320,7 @@ void strview_draw(const char *message)
     else
         line_at(LINES - 1, A_DIM,
                 "/ search  m region  u unique  +/- length  Enter go  r rescan"
-                "  V back  q quit");
+                "  v memory  q quit");
 }
 
 static void move_sel(long delta)
@@ -423,7 +423,7 @@ enum strview_result strview_key(int c, uint64_t *addr)
             break;
         }
         return SV_CLOSE;
-    case 'V': case 'b':
+    case 'v': case 'V': case 'b':
         return SV_CLOSE;
     case 'q': case 'c': case 'p': case 'r': case '?':
         return SV_UNHANDLED;

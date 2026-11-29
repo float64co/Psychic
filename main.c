@@ -534,9 +534,9 @@ static const char *help_lines[] = {
     "                  mappings: view start of mapping",
     "Backspace, b      go back",
     "g                 go to: 7ffd1234, rsp+20, heap, libc.so.6+1000",
-    "v                 toggle hex dump / 8-byte words",
-    "V                 strings view (/ search, m region, u unique, +/-)",
-    "f                 floating-point and SIMD registers (v: format)",
+    "w                 toggle hex dump / 8-byte words",
+    "v, V              strings view (/ search, m region, u unique, +/-)",
+    "f                 floating-point and SIMD registers (w: format)",
     "[ / ]             previous / next mapping",
     "r                 take a new snapshot (-s: reload)",
     "c / p / s         continue, pause, step (only with -s)",
@@ -570,9 +570,9 @@ static void draw_panes(const char *msg)
         put(LINES - 1, 0, COLS - 1, A_BOLD, msg);
     else
         put(LINES - 1, 0, COLS - 1, A_DIM,
-            stop_mode ? "Tab pane  g goto  v view  V strings  f fpu/simd  "
+            stop_mode ? "Tab pane  g goto  w words  v strings  f fpu/simd  "
                         "c/p run  ? help  q quit"
-                      : "Tab pane  g goto  v view  V strings  f fpu/simd  "
+                      : "Tab pane  g goto  w words  v strings  f fpu/simd  "
                         "r snapshot  ? help  q quit");
 }
 
@@ -802,7 +802,8 @@ static void handle_key(int c)
     }
     switch (c) {
     case 'f': ui.floats = 1; break;
-    case 'V':
+    case 'v': case 'V':
+        ui.floats = 0;
         ui.strings = 1;
         strview_open(&tg, &quit_flag);
         break;
@@ -829,7 +830,7 @@ static void handle_key(int c)
     case '\n': case '\r': case KEY_ENTER: activate(); break;
     case KEY_BACKSPACE: case 127: case 8: case 'b': back(); break;
     case 'g': prompt_goto(); break;
-    case 'v':
+    case 'w':
         ui.ptr_view = !ui.ptr_view;
         if (ui.ptr_view)
             ui.cursor &= ~(uint64_t)7;
@@ -959,6 +960,10 @@ int main(int argc, char **argv)
     else if (tg.nmaps)
         ui.cursor = tg.maps[0].start;
     ui.top = ui.cursor & ~(uint64_t)15;
+
+    /* start in the strings view; v goes to registers and memory */
+    ui.strings = 1;
+    strview_open(&tg, &quit_flag);
 
     int dirty = 1;
     while (!quit_flag) {

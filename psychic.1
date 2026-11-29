@@ -167,13 +167,13 @@ Go to an address (see
 .B Esc
 cancels.
 .TP
-.B v
+.B w
 Toggle between the hex dump and the word view.
 .TP
 .BR [ ", " ]
 Jump to the previous or next mapping.
 .TP
-.B V
+.BR v ", " V
 Open the
 .BR "STRINGS VIEW" .
 .TP
@@ -218,8 +218,11 @@ Changed values are red.
 .BR Up ", " Down ", " PgUp ", " PgDn ", " Home ", " End
 Scroll.
 .TP
-.B v
+.B w
 Cycle the vector format: 64\-bit hex, f32, f64, i32, bytes.
+.TP
+.BR v ", " V
+Open the strings view.
 .TP
 .BR f ", " b ", " Esc
 Return to the main view.
@@ -229,6 +232,8 @@ work as in the main view.
 .SH STRINGS VIEW
 A full-screen list of the strings in the target's readable memory, with the
 address, region and encoding of each.
+.B psychic
+starts in this view.
 The selected string is shown wrapped underneath.
 The target must be paused to scan it.
 The list is a snapshot, marked
@@ -265,8 +270,8 @@ Take a new snapshot and scan it (with
 .BR \-s ,
 rescan).
 .TP
-.BR V ", " b ", " Esc
-Return to the main view.
+.BR v ", " V ", " b ", " Esc
+Go to the main view of registers, memory and mappings.
 .B Esc
 clears a search first.
 .PP

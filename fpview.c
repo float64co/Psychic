@@ -181,7 +181,7 @@ void fpview_draw(const struct fpregs *regs, const struct fpregs *old,
     attron(attr);
     mvaddnstr(LINES - 1, 0,
               message[0] ? message
-                         : "arrows/PgUp/PgDn scroll  v format  t thread  "
+                         : "arrows scroll  w format  v strings  t thread  "
                            "r snapshot  f back  q quit",
               COLS - 1);
     attroff(attr);
@@ -196,9 +196,9 @@ int fpview_key(int c)
     case KEY_NPAGE: fv.top += fv.page; break;
     case KEY_HOME: fv.top = 0; break;
     case KEY_END: fv.top = MAX_ROWS; break; /* clamped when drawn */
-    case 'v': fv.format = (fv.format + 1) % F_COUNT; break;
+    case 'w': fv.format = (fv.format + 1) % F_COUNT; break;
     case 'f': case 'b': case 27: return 1;
-    case 'q': case 'c': case 'p': case 's': case 't': case 'r': case '?':
+    case 'v': case 'V': case 'q': case 'c': case 'p': case 's': case 't': case 'r': case '?':
         return -1;
     }
     if (fv.top < 0)
