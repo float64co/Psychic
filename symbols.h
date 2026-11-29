@@ -1,0 +1,27 @@
+/* symbols.h - names for addresses, from the ELF images the target has mapped. */
+#ifndef SYMBOLS_H
+#define SYMBOLS_H
+
+#include "target.h"
+
+struct symhit {
+    const char *name, *module;
+    uint64_t start, size; /* size is 0 if the symbol does not record one */
+    uint64_t offset;      /* of the looked-up address from start */
+};
+
+/* Call after the target's mappings may have changed. */
+void sym_maps_changed(void);
+void sym_free(void);
+
+/* Returns 0 if addr lies inside a known symbol. */
+int  sym_lookup(struct target *t, uint64_t addr, struct symhit *hit);
+int  sym_find(struct target *t, const char *name, uint64_t *addr);
+/* Name of the import that is bound through the GOT slot, or NULL. */
+const char *sym_got_name(struct target *t, uint64_t slot);
+/* Address of the .eh_frame_hdr covering pc in the target, or 0. */
+uint64_t sym_eh_frame_hdr(struct target *t, uint64_t pc);
+/* "libc.so.6!read+0x12", else "mapping+0x34", else "" if unmapped. */
+void sym_describe(struct target *t, uint64_t addr, char *out, size_t len);
+
+#endif
