@@ -208,6 +208,19 @@ With
 .BR \-s ,
 reload registers and mappings.
 .TP
+.B P
+Return to the
+.BR "PROCESS LIST" ,
+from any view.
+Choosing a process opens it afresh;
+.B Esc
+returns to the current one.
+With
+.BR \-s ,
+the current process is detached while the list is open, and
+.B Esc
+attaches to it again.
+.TP
 .B ?
 Show help.
 Any key closes it.
@@ -252,6 +265,23 @@ A frame marked
 was guessed by following
 .BR rbp .
 Inlined functions are not listed.
+.SH TAMPERED ELF HEADERS
+The loader ignores section headers, but static tools believe them.
+.B psychic
+takes code from memory, and imported and exported names from the dynamic tables
+that the loader uses.
+If the section headers of a mapped file point away from the loaded bytes, or at
+different dynamic tables, a warning names the file and
+.B !ELF
+stays on the second row.
+Press
+.B !
+to see the warning again.
+.PP
+.B .symtab
+is never loaded, so it cannot be verified: its names can be forged without any
+warning.
+No warning is possible for a file that cannot be read.
 .SH FLOATING-POINT VIEW
 The selected thread's x87/MMX registers and control words,
 .BR mxcsr ,
@@ -280,6 +310,8 @@ A full-screen list of the strings in the target's readable memory, with the
 address, region and encoding of each.
 .B psychic
 starts in this view.
+The line above the list gives the size of the listed strings and of all the
+extracted strings, counted as text bytes, in SI units (1 kB is 1000 bytes).
 The selected string is shown wrapped underneath.
 The target must be paused to scan it.
 The list is a snapshot, marked
@@ -298,6 +330,8 @@ Search, ignoring case.
 keeps the search and
 .B Esc
 clears it.
+Clearing a search puts the selected string in the middle of the screen, among
+its neighbors.
 .TP
 .B m
 Cycle the region filter: all, heap, stack, anonymous, file data, code.

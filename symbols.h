@@ -21,6 +21,10 @@ int  sym_find(struct target *t, const char *name, uint64_t *addr);
 const char *sym_got_name(struct target *t, uint64_t slot);
 /* Address of the .eh_frame_hdr covering pc in the target, or 0. */
 uint64_t sym_eh_frame_hdr(struct target *t, uint64_t pc);
+/* Loads every module and looks for ELF section headers that contradict what is
+ * actually loaded. Writes one line per offending module to out and returns how
+ * many there are. */
+int  sym_check(struct target *t, char *out, size_t len);
 /* "libc.so.6!read+0x12", else "mapping+0x34", else "" if unmapped. */
 void sym_describe(struct target *t, uint64_t addr, char *out, size_t len);
 

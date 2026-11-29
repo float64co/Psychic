@@ -63,6 +63,7 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 | s | single-step the selected thread (`-s` only) |
 | t | next thread |
 | r | new snapshot (`-s`: reload) |
+| P | back to the process list (Esc there returns) |
 | ? | help |
 | q | detach and quit |
 
@@ -97,16 +98,29 @@ registers (whichever the system supports) and the AVX-512 mask registers.
 strings view. Arrows and PgUp/PgDn
 scroll, `t` changes thread, and `f`, `b` or Esc go back.
 
+## Tampered ELF headers
+
+Section headers can be made to disagree with what the loader really uses, so
+that static tools show false code or names
+([example](https://float64co.github.io/dirtyelf.txt)). psychic takes code and
+imported names from memory. If a mapped file's section headers point away from
+the loaded bytes, or at different dynamic tables, a warning lists the file and
+`!ELF` stays on the second row; `!` shows the warning again.
+
+`.symtab` is never loaded, so it cannot be checked and its names can be forged
+without any warning.
+
 ## Strings view
 
 psychic starts in this view; `v` or `V` switches between it and the registers
 and memory view. It lists the strings found in readable memory, with address,
-region and encoding. The selected string is shown in full underneath.
+region and encoding. The line above the list ends with the size of the listed strings and of
+all extracted strings, as text bytes in SI units (1 kB = 1000 bytes). The selected string is shown in full underneath.
 
 | Key | Action |
 |---|---|
 | arrows, PgUp, PgDn, Home, End | move; left/right scrolls long strings |
-| / | search (case-insensitive) |
+| / | search (case-insensitive); Esc clears it and centers the selected string |
 | m | region: all, heap, stack, anonymous, file data, code |
 | u | list each distinct string once, with a copy count |
 | + / - | change the minimum length (default 4, lowest 3) |

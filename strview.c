@@ -26,6 +26,7 @@ static struct {
     int have, stale;
     uint32_t *shown;       /* indices of the entries passing the filters */
     size_t nshown;
+    uint64_t shown_bytes;  /* text size of those entries */
     size_t sel, top;
     int rows;
     int hscroll;
@@ -67,6 +68,7 @@ static void apply_filters(void)
     free(sv.shown);
     sv.shown = malloc((sv.s.n ? sv.s.n : 1) * sizeof *sv.shown);
     sv.nshown = sv.sel = 0;
+    sv.shown_bytes = 0;
     /* for "unique": which texts are already listed */
     unsigned char *seen = sv.unique ? calloc(sv.s.n ? sv.s.n : 1, 1) : NULL;
     if (!sv.shown) {
@@ -90,6 +92,7 @@ static void apply_filters(void)
         if (f->addr <= keep)
             sv.sel = sv.nshown;
         sv.shown[sv.nshown++] = (uint32_t)i;
+        sv.shown_bytes += strlen(text_of(f));
     }
     free(seen);
 }
@@ -124,6 +127,7 @@ static void rescan(struct target *t, const volatile sig_atomic_t *quit)
     }
     struct progress_arg arg = { quit, -1 };
     sv.nshown = sv.sel = sv.top = 0;
+    sv.shown_bytes = 0;
     sv.hscroll = 0;
     sv.note[0] = '\0';
     erase();
@@ -276,19 +280,53 @@ static void draw_detail(int y)
     }
 }
 
+/* bytes with an SI prefix: powers of 1000 */
+static void format_size(uint64_t bytes, char *out, size_t len)
+{
+    static const char *unit[] = { "B", "kB", "MB", "GB", "TB" };
+    double v = (double)bytes;
+    int u = 0;
+    /* 999.95 would print as "1000.0" */
+    while (v >= 999.95 && u < 4) {
+        v /= 1000;
+        u++;
+    }
+    snprintf(out, len, u ? "%.1f %s" : "%.0f %s", v, unit[u]);
+}
+
 void strview_draw(const char *message)
 {
-    char head[512];
-    snprintf(head, sizeof head,
-             " Strings %zu of %zu | min %d | region: %s | unique: %s%s%s%s%s",
+    /* text size of what is listed and of everything extracted */
+    char listed[24], all[24], size[64];
+    format_size(sv.shown_bytes, listed, sizeof listed);
+    /* each string in the arena is followed by a NUL */
+    format_size(sv.s.used - sv.s.n, all, sizeof all);
+    snprintf(size, sizeof size, " | %s of %s", listed, all);
+
+    char head[800], counts[256], extra[256];
+    snprintf(counts, sizeof counts,
+             " Strings %zu of %zu | min %d | region: %s | unique: %s",
              sv.nshown, sv.s.n, sv.min_chars, region_names[sv.region],
-             sv.unique ? "on" : "off",
+             sv.unique ? "on" : "off");
+    /* narrow screen: shorter labels, so the size is not cut short */
+    if (strlen(counts) + strlen(size) > (size_t)COLS)
+        snprintf(counts, sizeof counts,
+                 " Strings %zu of %zu | min %d | %s | uniq: %s", sv.nshown,
+                 sv.s.n, sv.min_chars, region_names[sv.region],
+                 sv.unique ? "on" : "off");
+    snprintf(extra, sizeof extra, "%s%s%s%s",
              sv.filter[0] || sv.editing ? " | search: " : "", sv.filter,
              sv.editing ? "_" : "", sv.stale ? " | STALE (r rescans)" : "");
+    /* if it cannot all fit, let the size be cut rather than the search */
+    int fits = strlen(counts) + strlen(size) + strlen(extra) <= (size_t)COLS;
+    snprintf(head, sizeof head, "%s%s%s", counts,
+             fits || !extra[0] ? size : extra,
+             fits || !extra[0] ? extra : size);
     line_at(2, A_BOLD, head);
     snprintf(head, sizeof head, "%-14s%-*s %s", "ADDRESS", REGION_W, "REGION",
              sv.unique ? "ENC COPIES STRING" : "ENC STRING");
     line_at(3, COLOR_PAIR(C_TITLE) | A_BOLD, head);
+
 
     sv.rows = LINES - 4 - DETAIL_H - 1;
     if (sv.sel < sv.top)
@@ -319,8 +357,8 @@ void strview_draw(const char *message)
                 "  q quit");
     else
         line_at(LINES - 1, A_DIM,
-                "/ search  m region  u unique  +/- length  Enter go  r rescan"
-                "  v memory  q quit");
+                "/ search  m region  u unique  +/- len  Enter go  r rescan"
+                "  v mem  P list  q");
 }
 
 static void move_sel(long delta)
@@ -353,6 +391,20 @@ static int movement(int c)
     return 1;
 }
 
+/* Show the whole list again, with the selected string in mid-screen so that
+ * its neighbors on both sides are visible. */
+static void clear_search(void)
+{
+    sv.filter[0] = '\0';
+    apply_filters();
+
+    size_t half = (size_t)sv.rows / 2;
+    sv.top = sv.sel > half ? sv.sel - half : 0;
+    /* but do not leave blank rows at the end of the list */
+    if (sv.nshown > (size_t)sv.rows && sv.top > sv.nshown - sv.rows)
+        sv.top = sv.nshown - sv.rows;
+}
+
 static void edit_search(int c)
 {
     size_t n = strlen(sv.filter);
@@ -362,7 +414,8 @@ static void edit_search(int c)
     }
     if (c == 27) {
         sv.editing = 0;
-        sv.filter[0] = '\0';
+        clear_search();
+        return;
     } else if (c == KEY_BACKSPACE || c == 127 || c == 8) {
         /* remove a whole UTF-8 character */
         while (n && (sv.filter[--n] & 0xc0) == 0x80)
@@ -418,14 +471,13 @@ enum strview_result strview_key(int c, uint64_t *addr)
         return SV_JUMP;
     case 27:
         if (sv.filter[0]) { /* first Esc clears the search */
-            sv.filter[0] = '\0';
-            apply_filters();
+            clear_search();
             break;
         }
         return SV_CLOSE;
     case 'v': case 'V': case 'b':
         return SV_CLOSE;
-    case 'q': case 'c': case 'p': case 'r': case 'd': case 'T': case '?':
+    case 'q': case 'c': case 'p': case 'r': case 'd': case 'T': case '?': case '!': case 'P':
         return SV_UNHANDLED;
     }
     return SV_HANDLED;

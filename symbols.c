@@ -1,9 +1,10 @@
 /* symbols.c - names for addresses, from the ELF images the target has mapped.
  *
- * Symbol tables are not loaded into memory, so they are read from the files
- * (via /proc/PID/root), after checking that the file's headers still match what
- * is mapped. The vDSO has no file and is parsed straight from memory. All of
- * this is untrusted input. */
+ * Imports and exports come from the dynamic tables in memory, found through the
+ * program headers as the loader finds them. The fuller .symtab is not loaded,
+ * so it is read from the file (via /proc/PID/root) once the file's headers are
+ * seen to match what is mapped; the file's section headers are also checked for
+ * lies. All of this is untrusted input. */
 #define _GNU_SOURCE
 #include "symbols.h"
 
@@ -23,6 +24,7 @@ struct sym {
     const char *name;
     int global;
     int guessed; /* no size recorded: this one is an upper bound */
+    int dynamic; /* from the table the loader uses */
 };
 
 struct reloc {
@@ -42,6 +44,8 @@ struct module {
     size_t nrelocs, caprelocs;
     char *strtabs[4];
     int nstrtabs;
+    char finding[128]; /* first way the section headers lie */
+    int nfindings;
 };
 
 static struct module **mods;
@@ -171,7 +175,7 @@ static void sync_modules(struct target *t)
 }
 
 static void add_symbol(struct module *m, uint64_t addr, uint64_t size,
-                       const char *name, int global, int guessed)
+                       const char *name, int global, int guessed, int dynamic)
 {
     if (m->nsyms == m->capsyms) {
         size_t cap = m->capsyms ? m->capsyms * 2 : 256;
@@ -182,7 +186,8 @@ static void add_symbol(struct module *m, uint64_t addr, uint64_t size,
         m->syms = p;
         m->capsyms = cap;
     }
-    m->syms[m->nsyms++] = (struct sym){ addr, size, name, global, guessed };
+    m->syms[m->nsyms++] =
+        (struct sym){ addr, size, name, global, guessed, dynamic };
 }
 
 static void add_reloc(struct module *m, uint64_t slot, const char *name)
@@ -199,71 +204,271 @@ static void add_reloc(struct module *m, uint64_t slot, const char *name)
     m->relocs[m->nrelocs++] = (struct reloc){ slot, name };
 }
 
-/* Symbols of one table, plus the GOT relocations that refer to it. */
-static void load_table(struct module *m, const struct source *s,
-                       const Elf64_Shdr *sh, size_t nsh, size_t index,
-                       uint64_t bias)
+/* The PT_LOAD segment containing [addr, addr+size), as linked, or NULL. */
+static const Elf64_Phdr *segment_of(const Elf64_Phdr *ph, int nph,
+                                    uint64_t addr, uint64_t size,
+                                    int in_file)
+{
+    for (int i = 0; i < nph; i++) {
+        uint64_t len = in_file ? ph[i].p_filesz : ph[i].p_memsz;
+        if (ph[i].p_type == PT_LOAD && addr >= ph[i].p_vaddr &&
+            addr - ph[i].p_vaddr < len &&
+            size <= len - (addr - ph[i].p_vaddr))
+            return &ph[i];
+    }
+    return NULL;
+}
+
+/* what the dynamic loader itself uses, as addresses in the target */
+struct dynamic {
+    uint64_t symtab, strtab, strsz, jmprel, pltrelsz, rela, relasz;
+    uint64_t hash, gnu_hash;
+};
+
+static void read_dynamic(const struct source *mem, const struct module *m,
+                         const Elf64_Phdr *ph, int nph, uint64_t bias,
+                         struct dynamic *d)
+{
+    memset(d, 0, sizeof *d);
+    for (int i = 0; i < nph; i++) {
+        if (ph[i].p_type != PT_DYNAMIC || ph[i].p_memsz > 1 << 16)
+            continue;
+        uint64_t off = bias + ph[i].p_vaddr - mem->base;
+        for (size_t k = 0; k < ph[i].p_memsz / sizeof(Elf64_Dyn); k++) {
+            Elf64_Dyn e;
+            if (source_read(mem, off + k * sizeof e, &e, sizeof e) != 0 ||
+                e.d_tag == DT_NULL)
+                break;
+            uint64_t v = e.d_un.d_val, *address = NULL;
+            switch (e.d_tag) {
+            case DT_SYMTAB: address = &d->symtab; break;
+            case DT_STRTAB: address = &d->strtab; break;
+            case DT_JMPREL: address = &d->jmprel; break;
+            case DT_RELA: address = &d->rela; break;
+            case DT_HASH: address = &d->hash; break;
+            case DT_GNU_HASH: address = &d->gnu_hash; break;
+            case DT_STRSZ: d->strsz = v; break;
+            case DT_PLTRELSZ: d->pltrelsz = v; break;
+            case DT_RELASZ: d->relasz = v; break;
+            }
+            /* the loader relocates these in place for some objects only */
+            if (address) {
+                if (v < m->lo)
+                    v += bias;
+                *address = v >= m->lo && v < m->hi ? v : 0;
+            }
+        }
+    }
+}
+
+#define MAX_DYNSYMS (1u << 20)
+
+/* the dynamic symbol table has no recorded length: ask its hash table */
+static size_t count_dynsyms(const struct source *mem, const struct dynamic *d)
+{
+    uint32_t head[4];
+    if (d->hash &&
+        source_read(mem, d->hash - mem->base, head, 8) == 0)
+        return head[1] < MAX_DYNSYMS ? head[1] : 0;
+    if (!d->gnu_hash ||
+        source_read(mem, d->gnu_hash - mem->base, head, sizeof head) != 0)
+        return 0;
+
+    uint32_t nbuckets = head[0], first = head[1], last = 0;
+    uint64_t buckets = d->gnu_hash - mem->base + 16 + (uint64_t)head[2] * 8;
+    if (nbuckets > MAX_DYNSYMS || first > MAX_DYNSYMS)
+        return 0;
+    uint32_t *b = source_load(mem, buckets, (uint64_t)nbuckets * 4);
+    for (uint32_t i = 0; b && i < nbuckets; i++)
+        if (b[i] > last)
+            last = b[i];
+    free(b);
+    if (last < first || last >= MAX_DYNSYMS)
+        return first;
+    /* walk the last chain to its end marker */
+    uint64_t chain = buckets + (uint64_t)nbuckets * 4;
+    for (uint32_t v = 0; last < MAX_DYNSYMS; last++)
+        if (source_read(mem, chain + (uint64_t)(last - first) * 4, &v, 4) != 0
+            || v & 1)
+            break;
+    return last + 1;
+}
+
+static void add_elf_symbol(struct module *m, const Elf64_Phdr *ph, int nph,
+                           uint64_t bias, const Elf64_Sym *y, char *str,
+                           uint64_t strsize, uint64_t section_end, int dynamic)
+{
+    int type = ELF64_ST_TYPE(y->st_info);
+    if ((type != STT_FUNC && type != STT_OBJECT && type != STT_GNU_IFUNC) ||
+        y->st_shndx == SHN_UNDEF || y->st_shndx == SHN_ABS || !y->st_value ||
+        !y->st_name || y->st_name >= strsize)
+        return;
+    const Elf64_Phdr *seg = segment_of(ph, nph, y->st_value, 1, 0);
+    if (!seg)
+        return; /* names something that is never loaded */
+
+    char *name = str + y->st_name;
+    char *version = strchr(name, '@');
+    if (version && version != name)
+        *version = '\0';
+
+    /* Hand-written assembly often records no size. Assume it runs on, but
+     * never past the end of its segment (or section, if that is nearer). */
+    uint64_t size = y->st_size;
+    if (!size) {
+        uint64_t end = seg->p_vaddr + seg->p_memsz;
+        if (section_end > y->st_value && section_end < end)
+            end = section_end;
+        size = end - y->st_value < 4096 ? end - y->st_value : 4096;
+    }
+    add_symbol(m, bias + y->st_value, size, name,
+               ELF64_ST_BIND(y->st_info) != STB_LOCAL, !y->st_size, dynamic);
+}
+
+/* Imports and exports, found the way the dynamic loader finds them. Section
+ * headers are not consulted, so they cannot misdirect this. */
+static void load_dynamic(struct module *m, const struct source *mem,
+                         const Elf64_Phdr *ph, int nph, uint64_t bias,
+                         const struct dynamic *d)
+{
+    if (!d->symtab || !d->strtab || m->nstrtabs == 4)
+        return;
+    char *str = source_load(mem, d->strtab - mem->base, d->strsz);
+    if (!str)
+        return;
+    m->strtabs[m->nstrtabs++] = str; /* names point into it */
+
+    struct {
+        uint64_t addr, size;
+    } tables[2] = { { d->jmprel, d->pltrelsz }, { d->rela, d->relasz } };
+    Elf64_Rela *rela[2] = { NULL, NULL };
+    size_t nrela[2] = { 0, 0 };
+    size_t count = count_dynsyms(mem, d);
+    for (int t = 0; t < 2; t++) {
+        if (!tables[t].addr)
+            continue;
+        rela[t] = source_load(mem, tables[t].addr - mem->base, tables[t].size);
+        nrela[t] = rela[t] ? tables[t].size / sizeof(Elf64_Rela) : 0;
+        /* imports are not necessarily covered by the hash table */
+        for (size_t k = 0; k < nrela[t]; k++) {
+            uint64_t n = ELF64_R_SYM(rela[t][k].r_info);
+            if (n < MAX_DYNSYMS && n >= count)
+                count = n + 1;
+        }
+    }
+
+    Elf64_Sym *syms =
+        source_load(mem, d->symtab - mem->base, count * sizeof *syms);
+    for (size_t i = 0; syms && i < count; i++)
+        add_elf_symbol(m, ph, nph, bias, &syms[i], str, d->strsz, 0, 1);
+    for (int t = 0; t < 2; t++) {
+        for (size_t k = 0; syms && k < nrela[t]; k++) {
+            uint32_t type = ELF64_R_TYPE(rela[t][k].r_info);
+            uint64_t n = ELF64_R_SYM(rela[t][k].r_info);
+            if ((type == R_X86_64_JUMP_SLOT || type == R_X86_64_GLOB_DAT) &&
+                n < count && syms[n].st_name && syms[n].st_name < d->strsz)
+                add_reloc(m, bias + rela[t][k].r_offset,
+                          str + syms[n].st_name);
+        }
+        free(rela[t]);
+    }
+    free(syms);
+}
+
+/* .symtab is never loaded, so it can only be taken on trust. */
+static void load_symtab(struct module *m, const struct source *file,
+                        const Elf64_Shdr *sh, size_t nsh, size_t index,
+                        const Elf64_Phdr *ph, int nph, uint64_t bias)
 {
     const Elf64_Shdr *st = &sh[index];
     if (st->sh_link >= nsh || m->nstrtabs == 4)
         return;
     uint64_t strsize = sh[st->sh_link].sh_size;
-    char *str = source_load(s, sh[st->sh_link].sh_offset, strsize);
-    Elf64_Sym *syms = source_load(s, st->sh_offset, st->sh_size);
-    size_t count = st->sh_size / sizeof *syms;
+    char *str = source_load(file, sh[st->sh_link].sh_offset, strsize);
+    Elf64_Sym *syms = source_load(file, st->sh_offset, st->sh_size);
     if (!str || !syms) {
         free(str);
         free(syms);
         return;
     }
-    m->strtabs[m->nstrtabs++] = str; /* names point into it */
-
-    for (size_t i = 0; i < nsh; i++) {
-        if (sh[i].sh_type != SHT_RELA || sh[i].sh_link != index)
-            continue;
-        Elf64_Rela *rela = source_load(s, sh[i].sh_offset, sh[i].sh_size);
-        for (size_t k = 0; rela && k < sh[i].sh_size / sizeof *rela; k++) {
-            uint32_t type = ELF64_R_TYPE(rela[k].r_info);
-            uint64_t n = ELF64_R_SYM(rela[k].r_info);
-            if ((type == R_X86_64_JUMP_SLOT || type == R_X86_64_GLOB_DAT) &&
-                n < count && syms[n].st_name && syms[n].st_name < strsize)
-                add_reloc(m, bias + rela[k].r_offset, str + syms[n].st_name);
-        }
-        free(rela);
-    }
-
-    for (size_t i = 0; i < count; i++) {
-        const Elf64_Sym *y = &syms[i];
-        int type = ELF64_ST_TYPE(y->st_info);
-        if ((type != STT_FUNC && type != STT_OBJECT &&
-             type != STT_GNU_IFUNC) ||
-            y->st_shndx == SHN_UNDEF || y->st_shndx == SHN_ABS ||
-            !y->st_value || !y->st_name || y->st_name >= strsize)
-            continue;
-        char *name = str + y->st_name;
-        char *version = strchr(name, '@');
-        if (version && version != name)
-            *version = '\0';
-        /* Hand-written assembly often records no size. Assume it runs on,
-         * but never past the end of its section. */
-        uint64_t size = y->st_size;
-        if (!size && y->st_shndx < nsh) {
-            uint64_t end = sh[y->st_shndx].sh_addr + sh[y->st_shndx].sh_size;
-            if (end > y->st_value)
-                size = end - y->st_value < 4096 ? end - y->st_value : 4096;
-        }
-        add_symbol(m, bias + y->st_value, size, name,
-                   ELF64_ST_BIND(y->st_info) != STB_LOCAL, !y->st_size);
+    m->strtabs[m->nstrtabs++] = str;
+    for (size_t i = 0; i < st->sh_size / sizeof *syms; i++) {
+        uint16_t x = syms[i].st_shndx;
+        uint64_t end = x < nsh ? sh[x].sh_addr + sh[x].sh_size : 0;
+        add_elf_symbol(m, ph, nph, bias, &syms[i], str, strsize, end, 0);
     }
     free(syms);
 }
 
-/* the preferred name of an address sorts first */
+/* keeps the first problem found and counts the rest */
+static void report(struct module *m, const char *section, const char *what)
+{
+    if (m->nfindings++)
+        return;
+    snprintf(m->finding, sizeof m->finding, "%.40s %s", section, what);
+    for (char *c = m->finding; *c; c++)
+        if (*c < 0x20 || *c > 0x7e)
+            *c = '?'; /* the name comes from the file */
+}
+
+/* Section headers are what static tools believe; the loader ignores them.
+ * Look for any that disagree with what actually gets loaded. */
+static void check_sections(struct module *m, const struct source *file,
+                           const Elf64_Ehdr *eh, const Elf64_Shdr *sh,
+                           const Elf64_Phdr *ph, uint64_t bias,
+                           const struct dynamic *d)
+{
+    char *names = NULL;
+    uint64_t names_len = 0;
+    if (eh->e_shstrndx < eh->e_shnum) {
+        names_len = sh[eh->e_shstrndx].sh_size;
+        names = source_load(file, sh[eh->e_shstrndx].sh_offset, names_len);
+    }
+
+    int rela_sections = 0, jmprel_seen = 0, rela_seen = 0;
+    for (size_t i = 0; i < eh->e_shnum; i++) {
+        const Elf64_Shdr *s = &sh[i];
+        if (!(s->sh_flags & SHF_ALLOC) || !s->sh_size)
+            continue;
+        const char *name = names && s->sh_name < names_len && names[s->sh_name]
+                               ? names + s->sh_name : "(unnamed section)";
+        if (s->sh_type != SHT_NOBITS) { /* NOBITS has no bytes to lie about */
+            const Elf64_Phdr *seg =
+                segment_of(ph, eh->e_phnum, s->sh_addr, s->sh_size, 1);
+            if (!seg || s->sh_offset - seg->p_offset !=
+                            s->sh_addr - seg->p_vaddr)
+                report(m, name, "header points away from the loaded bytes");
+        }
+        /* consistent with a segment, yet not what the loader will read */
+        uint64_t at = bias + s->sh_addr;
+        if (s->sh_type == SHT_DYNSYM) {
+            if (d->symtab && at != d->symtab)
+                report(m, name, "is not the symbol table the loader uses");
+            if (d->strtab && s->sh_link < eh->e_shnum &&
+                bias + sh[s->sh_link].sh_addr != d->strtab)
+                report(m, name, "uses other strings than the loader");
+        }
+        if (s->sh_type == SHT_RELA) {
+            rela_sections = 1;
+            jmprel_seen |= at == d->jmprel;
+            rela_seen |= at == d->rela;
+        }
+    }
+    if (rela_sections && d->jmprel && d->pltrelsz && !jmprel_seen)
+        report(m, ".rela.plt", "is not where the loader reads relocations");
+    if (rela_sections && d->rela && d->relasz && !rela_seen)
+        report(m, ".rela.dyn", "is not where the loader reads relocations");
+    free(names);
+}
+
+/* an address has one name: the loader's own beats the unverifiable one */
 static int by_addr(const void *a, const void *b)
 {
     const struct sym *x = a, *y = b;
     if (x->addr != y->addr)
         return x->addr < y->addr ? -1 : 1;
+    if (x->dynamic != y->dynamic)
+        return y->dynamic - x->dynamic;
     if (x->global != y->global)
         return y->global - x->global;
     int u = (x->name[0] == '_') - (y->name[0] == '_');
@@ -296,33 +501,57 @@ static int open_image(const struct target *t, const char *path)
     return fd;
 }
 
-static void load_module(struct target *t, struct module *m)
+/* .symtab and the section checks, which need the section header table */
+static void load_sections(struct target *t, struct module *m,
+                          const struct source *mem, const Elf64_Ehdr *mapped,
+                          const Elf64_Phdr *ph, uint64_t bias,
+                          const struct dynamic *d)
 {
-    struct source mem = { -1, t, m->base };
-    Elf64_Ehdr mapped;
-    if (source_read(&mem, 0, &mapped, sizeof mapped) != 0)
-        return; /* unreadable just now: try again later */
-    m->loaded = 1;
-    if (memcmp(mapped.e_ident, ELFMAG, SELFMAG))
-        return;
-
-    struct source src = mem;
-    int vdso = !strcmp(m->path, "[vdso]");
-    if (!vdso && (src.fd = open_image(t, m->path)) < 0)
+    struct source file = *mem; /* the vDSO is its own file */
+    if (strcmp(m->path, "[vdso]") && (file.fd = open_image(t, m->path)) < 0)
         return;
 
     Elf64_Ehdr eh;
-    Elf64_Phdr *ph = NULL, *check = NULL;
+    Elf64_Phdr *disk = NULL;
     Elf64_Shdr *sh = NULL;
-    if (source_read(&src, 0, &eh, sizeof eh) != 0 ||
-        memcmp(&eh, &mapped, sizeof eh) || /* replaced on disk? */
+    size_t phsize = (size_t)mapped->e_phnum * sizeof *disk;
+    if (source_read(&file, 0, &eh, sizeof eh) != 0 ||
+        memcmp(&eh, mapped, sizeof eh) || /* replaced on disk? */
+        !(disk = source_load(&file, eh.e_phoff, phsize)) ||
+        memcmp(disk, ph, phsize) || eh.e_shentsize != sizeof *sh ||
+        !eh.e_shnum || eh.e_shnum > 4096 ||
+        !(sh = source_load(&file, eh.e_shoff,
+                           (uint64_t)eh.e_shnum * sizeof *sh)))
+        goto done;
+
+    check_sections(m, &file, &eh, sh, ph, bias, d);
+    for (size_t i = 0; i < eh.e_shnum; i++)
+        if (sh[i].sh_type == SHT_SYMTAB)
+            load_symtab(m, &file, sh, eh.e_shnum, i, ph, eh.e_phnum, bias);
+
+done:
+    free(disk);
+    free(sh);
+    if (file.fd >= 0)
+        close(file.fd);
+}
+
+static void load_module(struct target *t, struct module *m)
+{
+    struct source mem = { -1, t, m->base };
+    Elf64_Ehdr eh;
+    if (source_read(&mem, 0, &eh, sizeof eh) != 0)
+        return; /* unreadable just now: try again later */
+    m->loaded = 1;
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
         eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_X86_64 ||
-        eh.e_phentsize != sizeof *ph || !eh.e_phnum || eh.e_phnum > 512)
-        goto done;
-    ph = source_load(&src, eh.e_phoff, (uint64_t)eh.e_phnum * sizeof *ph);
-    check = source_load(&mem, eh.e_phoff, (uint64_t)eh.e_phnum * sizeof *ph);
-    if (!ph || !check || memcmp(ph, check, eh.e_phnum * sizeof *ph))
-        goto done;
+        eh.e_phentsize != sizeof(Elf64_Phdr) || !eh.e_phnum ||
+        eh.e_phnum > 512)
+        return;
+    Elf64_Phdr *ph =
+        source_load(&mem, eh.e_phoff, (uint64_t)eh.e_phnum * sizeof *ph);
+    if (!ph)
+        return;
 
     const Elf64_Phdr *first = NULL;
     uint64_t top = 0;
@@ -334,22 +563,21 @@ static void load_module(struct target *t, struct module *m)
         if (ph[i].p_vaddr + ph[i].p_memsz > top)
             top = ph[i].p_vaddr + ph[i].p_memsz;
     }
-    if (!first)
-        goto done;
-    uint64_t bias =
-        m->base - ((first->p_vaddr - first->p_offset) & ~(uint64_t)0xfff);
-    m->lo = m->base;
-    m->hi = bias + top;
-    for (int i = 0; i < eh.e_phnum; i++)
-        if (ph[i].p_type == PT_GNU_EH_FRAME)
-            m->eh_frame_hdr = bias + ph[i].p_vaddr;
+    if (first) {
+        uint64_t bias =
+            m->base - ((first->p_vaddr - first->p_offset) & ~(uint64_t)0xfff);
+        m->lo = m->base;
+        m->hi = bias + top;
+        for (int i = 0; i < eh.e_phnum; i++)
+            if (ph[i].p_type == PT_GNU_EH_FRAME)
+                m->eh_frame_hdr = bias + ph[i].p_vaddr;
 
-    if (eh.e_shentsize != sizeof *sh || !eh.e_shnum || eh.e_shnum > 4096)
-        goto done;
-    sh = source_load(&src, eh.e_shoff, (uint64_t)eh.e_shnum * sizeof *sh);
-    for (size_t i = 0; sh && i < eh.e_shnum; i++)
-        if (sh[i].sh_type == SHT_SYMTAB || sh[i].sh_type == SHT_DYNSYM)
-            load_table(m, &src, sh, eh.e_shnum, i, bias);
+        struct dynamic d;
+        read_dynamic(&mem, m, ph, eh.e_phnum, bias, &d);
+        load_dynamic(m, &mem, ph, eh.e_phnum, bias, &d);
+        load_sections(t, m, &mem, &eh, ph, bias, &d);
+    }
+    free(ph);
 
     if (m->nsyms) {
         qsort(m->syms, m->nsyms, sizeof *m->syms, by_addr);
@@ -361,13 +589,29 @@ static void load_module(struct target *t, struct module *m)
     }
     if (m->nrelocs)
         qsort(m->relocs, m->nrelocs, sizeof *m->relocs, by_slot);
+}
 
-done:
-    free(ph);
-    free(check);
-    free(sh);
-    if (src.fd >= 0)
-        close(src.fd);
+int sym_check(struct target *t, char *out, size_t len)
+{
+    int flagged = 0;
+    size_t used = 0;
+    out[0] = '\0';
+    sync_modules(t);
+    for (size_t i = 0; i < nmods; i++) {
+        struct module *m = mods[i];
+        if (!m->loaded)
+            load_module(t, m);
+        if (!m->nfindings)
+            continue;
+        flagged++;
+        if (used < len)
+            used += snprintf(out + used, len - used,
+                             m->nfindings > 1 ? "%s: %s (+%d more)\n"
+                                              : "%s: %s\n",
+                             base_name(m->path), m->finding,
+                             m->nfindings - 1);
+    }
+    return flagged;
 }
 
 static struct module *module_at(struct target *t, uint64_t addr)

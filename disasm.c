@@ -92,7 +92,7 @@ static void name_of(struct target *t, uint64_t addr, char *out, size_t len)
 {
     struct symhit h;
     uint64_t slot, value;
-    if (sym_lookup(t, addr, &h) == 0) {
+    if (sym_lookup(t, addr, &h) == 0 && h.size) {
         sym_describe(t, addr, out, len);
         return;
     }

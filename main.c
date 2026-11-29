@@ -79,6 +79,9 @@ static struct {
 
     int mem_rows, bpr, map_rows;    /* geometry from the last draw */
     int help;
+    char tamper[2048];              /* one line per module that lies */
+    int ntampered;
+    int alert;                      /* the warning box is open */
     int strings;                    /* showing the strings view */
     char msg[160];
 } ui;
@@ -152,6 +155,17 @@ static void refresh_state(void)
         if (ui.mode == M_CODE && ui.cursor == ui.last_rip)
             ui.cursor = ui.regs.rip;
         ui.last_rip = ui.regs.rip;
+    }
+    int readable = 0;
+    for (size_t i = 0; i < tg.nthreads; i++)
+        readable |= tg.threads[i].stopped;
+    if (readable) { /* open the warning whenever there is news */
+        char found[sizeof ui.tamper];
+        int n = sym_check(&tg, found, sizeof found);
+        if (n && strcmp(found, ui.tamper))
+            ui.alert = 1;
+        memcpy(ui.tamper, found, sizeof found);
+        ui.ntampered = n;
     }
     if (ui.map_sel >= (int)tg.nmaps)
         ui.map_sel = tg.nmaps ? (int)tg.nmaps - 1 : 0;
@@ -671,6 +685,7 @@ static const char *help_lines[] = {
     "r                 take a new snapshot (-s: reload)",
     "c / p / s         continue, pause, step (only with -s)",
     "t / q             next thread / detach and quit",
+    "! / P             tampered ELF warnings / back to process list",
     "Numbers are hexadecimal. Red: changed since last snapshot or run.",
 };
 
@@ -684,6 +699,41 @@ static void draw_help(void)
     frame(y, x, h, w, "Help (any key closes)", 1);
     for (int i = 0; i < h - 2; i++)
         put(y + 1 + i, x + 2, w - 4, 0, help_lines[i]);
+}
+
+static void draw_alert(void)
+{
+    int w = COLS - 4 > 76 ? 76 : COLS - 4;
+    int listed = ui.ntampered > 6 ? 6 : ui.ntampered;
+    int h = listed + 11;
+    int y = (LINES - h) / 2, x = (COLS - w) / 2;
+    int red = (int)(COLOR_PAIR(C_CHANGED) | A_BOLD);
+
+    for (int i = 0; i < h; i++)
+        mvhline(y + i, x, ' ', w);
+    attron(red);
+    mvhline(y, x, '!', w);
+    mvhline(y + h - 1, x, '!', w);
+    attroff(red);
+    put(y + 1, x + 2, w - 4, red, "WARNING: TAMPERED ELF HEADERS DETECTED");
+
+    const char *line = ui.tamper;
+    for (int i = 0; i < listed && *line; i++) {
+        int n = (int)strcspn(line, "\n");
+        put(y + 3 + i, x + 2, n < w - 4 ? n : w - 4, A_BOLD, line);
+        line += n + (line[n] == '\n');
+    }
+
+    int at = y + 4 + listed;
+    static const char *text[] = {
+        "Section headers disagree with what the loader really uses.",
+        "objdump, readelf and gdb (before 'run') may show false code or names.",
+        "psychic reads code and imported names from memory.",
+        "Other names from these files come from .symtab: do not trust them.",
+    };
+    for (int i = 0; i < 4; i++)
+        put(at + i, x + 2, w - 4, 0, text[i]);
+    put(at + 5, x + 2, w - 4, A_DIM, "Any key closes. ! shows this again.");
 }
 
 static void draw_panes(const char *msg)
@@ -711,9 +761,9 @@ static void draw_panes(const char *msg)
     else
         put(LINES - 1, 0, COLS - 1, A_DIM,
             stop_mode ? "g goto  w view  d code  T stacks  v strings  f fpu  "
-                        "c/p/s run  ? help  q"
+                        "c/p/s run  P list  ?"
                       : "g goto  w view  d code  T stacks  v strings  f fpu  "
-                        "r snap  ? help  q");
+                        "r snap  P list  ?");
 }
 
 static void draw(void)
@@ -753,7 +803,13 @@ static void draw(void)
              tg.comm, (int)ui.tid, idx + 1, tg.nthreads, state);
 
     draw_title();
-    put(1, 0, COLS, A_BOLD, line);
+    if (ui.ntampered) { /* stays up in every view */
+        put(1, 0, COLS, (int)(COLOR_PAIR(C_CHANGED) | A_BOLD | A_REVERSE),
+            " !ELF ");
+        put(1, 6, COLS - 6, A_BOLD, line);
+    } else {
+        put(1, 0, COLS, A_BOLD, line);
+    }
 
     const char *msg = ui.msg[0] ? ui.msg : tg.event;
     if (ui.strings)
@@ -767,6 +823,8 @@ static void draw(void)
         draw_panes(msg);
     if (ui.help)
         draw_help();
+    if (ui.alert)
+        draw_alert();
     refresh();
 }
 
@@ -934,9 +992,74 @@ static void reload(void)
         stackview_open(&tg, ui.tid);
 }
 
+/* Set up the view of a newly opened target, starting in the strings view. */
+static void start_viewing(void)
+{
+    sym_free(); /* cached by path and address, which processes can share */
+    strview_free();
+    memset(&ui, 0, sizeof ui);
+
+    ui.tid = tg.pid;
+    ui.focus = P_MEM;
+    ui.bpr = 16;
+    refresh_state();
+    if (ui.have_regs)
+        ui.cursor = ui.regs.rsp;
+    else if (tg.nmaps)
+        ui.cursor = tg.maps[0].start;
+    ui.top = ui.cursor & ~(uint64_t)15;
+
+    /* v goes from here to registers and memory */
+    ui.strings = 1;
+    strview_open(&tg, &quit_flag);
+}
+
+/* Back to the process list. Esc there returns to the current target. */
+static void choose_process(void)
+{
+    pid_t previous = tg.pid, selected = previous;
+    char err[320] = "";
+
+    /* never keep one process stopped while the user browses for another */
+    if (stop_mode)
+        target_detach(&tg);
+
+    while (!quit_flag) {
+        pid_t pid = pick_process(stop_mode, 1, err[0] ? err : NULL, &selected,
+                                 &quit_flag);
+        if (!pid)
+            break;
+        if (pid < 0) { /* cancelled */
+            if (!stop_mode)
+                return; /* the old snapshot is untouched */
+            if (open_target(&tg, previous, err, sizeof err) != 0)
+                continue;
+            strview_stale();
+            sym_maps_changed();
+            refresh_state();
+            if (ui.strings)
+                strview_open(&tg, &quit_flag);
+            return;
+        }
+        struct target next;
+        if (open_target(&next, pid, err, sizeof err) != 0)
+            continue;
+        target_detach(&tg);
+        tg = next;
+        start_viewing();
+        return;
+    }
+    quit_flag = 1;
+}
+
 static void handle_key(int c)
 {
     ui.msg[0] = '\0';
+    if (ui.alert) {
+        if (c != KEY_RESIZE)
+            ui.alert = 0;
+        return;
+    }
     if (ui.help) {
         ui.help = 0;
         return;
@@ -1001,6 +1124,14 @@ static void handle_key(int c)
         break;
     case 'q': quit_flag = 1; break;
     case '?': ui.help = 1; break;
+    case 'P': choose_process(); break;
+    case '!':
+        if (ui.ntampered)
+            ui.alert = 1;
+        else
+            snprintf(ui.msg, sizeof ui.msg,
+                     "no tampered ELF headers detected");
+        break;
     case '\t': ui.focus = (ui.focus + 1) % P_COUNT; break;
     case KEY_BTAB: ui.focus = (ui.focus + P_COUNT - 1) % P_COUNT; break;
     case KEY_UP: case 'k': move_by(-1); break;
@@ -1106,7 +1237,7 @@ static int attach_from_list(void)
     char err[320] = "";
     pid_t selected = 0;
     for (;;) {
-        pid_t pid = pick_process(stop_mode, err[0] ? err : NULL, &selected,
+        pid_t pid = pick_process(stop_mode, 0, err[0] ? err : NULL, &selected,
                                  &quit_flag);
         if (!pid)
             return -1;
@@ -1152,19 +1283,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    ui.tid = tg.pid;
-    ui.focus = P_MEM;
-    ui.bpr = 16;
-    refresh_state();
-    if (ui.have_regs)
-        ui.cursor = ui.regs.rsp;
-    else if (tg.nmaps)
-        ui.cursor = tg.maps[0].start;
-    ui.top = ui.cursor & ~(uint64_t)15;
-
-    /* start in the strings view; v goes to registers and memory */
-    ui.strings = 1;
-    strview_open(&tg, &quit_flag);
+    start_viewing();
 
     int dirty = 1;
     while (!quit_flag) {

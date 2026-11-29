@@ -134,7 +134,7 @@ static void row(int y, int attr, const char *s)
 }
 
 static void draw_list(const struct list *l, int sel, int top, int rows,
-                      int all, const char *msg)
+                      int all, int can_cancel, const char *msg)
 {
     erase();
     draw_title();
@@ -164,13 +164,17 @@ static void draw_list(const struct list *l, int sel, int top, int rows,
     }
     attron(A_DIM);
     mvaddnstr(LINES - 1, 0,
-              "arrows move  Enter attach  a all users  r refresh  q quit",
+              can_cancel ? "arrows move  Enter attach  a all users  r refresh"
+                           "  Esc back  q quit"
+                         : "arrows move  Enter attach  a all users  r refresh"
+                           "  q quit",
               COLS - 1);
     attroff(A_DIM);
     refresh();
 }
 
-pid_t pick_process(int confirm_hosts, const char *error, pid_t *selected,
+pid_t pick_process(int confirm_hosts, int can_cancel, const char *error,
+                   pid_t *selected,
                    const volatile sig_atomic_t *quit)
 {
     struct list l = { 0 };
@@ -206,7 +210,7 @@ pid_t pick_process(int confirm_hosts, const char *error, pid_t *selected,
         if (l.n)
             *selected = l.v[sel].pid;
         if (dirty) {
-            draw_list(&l, sel, top, rows, all, msg);
+            draw_list(&l, sel, top, rows, all, can_cancel, msg);
             dirty = 0;
         }
 
@@ -221,6 +225,9 @@ pid_t pick_process(int confirm_hosts, const char *error, pid_t *selected,
             confirm = 0;
 
         if (c == 'q') {
+            break;
+        } else if (c == 27 && can_cancel) {
+            result = -1;
             break;
         } else if (c == KEY_UP || c == 'k') {
             sel--;

@@ -159,7 +159,7 @@ int stackview_key(int c, pid_t *tid, uint64_t *pc)
         }
         break;
     case 'q': case 'c': case 'p': case 's': case 'r': case 'v': case 'V':
-    case 'd': case 'f': case '?':
+    case 'd': case 'f': case '?': case '!': case 'P':
         return -1;
     }
     if (sv.sel >= sv.n)
