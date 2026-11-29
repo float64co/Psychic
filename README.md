@@ -3,7 +3,9 @@
 A curses viewer for the registers and memory of a running Linux process,
 using ptrace. x86-64 only. It never writes to the target's memory or registers.
 
-![psychic showing the registers, memory and mappings of a running process](screenshot.png)
+![psychic showing legible text gleaned from the memory of a running process](screenshot.png)
+![psychic showing the registers, memory and mappings of a running process](screenshot2.png)
+![psychic showing disassembly of a running process](screenshot3.png)
 
 ## Build and run
 
