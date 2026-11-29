@@ -1,5 +1,6 @@
 /* psychic - a curses viewer for another process's registers and memory. */
 #define _GNU_SOURCE
+#include "fpview.h"
 #include "snapshot.h"
 #include "strview.h"
 #include "target.h"
@@ -54,6 +55,9 @@ static struct {
 
     struct user_regs_struct regs, old_regs;
     int have_regs, have_old_regs;
+    struct fpregs fp, old_fp;
+    int have_fp, have_old_fp;
+    int floats;                     /* showing the FPU/SIMD view */
 
     /* memory as it was on screen when the target last ran, to mark changes */
     uint8_t view[MAX_VIEW], view_ok[MAX_VIEW];
@@ -126,9 +130,10 @@ static void refresh_state(void)
 {
     if (thread_index() < 0 && tg.nthreads) {
         ui.tid = tg.threads[0].tid;
-        ui.have_old_regs = 0;
+        ui.have_old_regs = ui.have_old_fp = 0;
     }
     ui.have_regs = target_getregs(&tg, ui.tid, &ui.regs) == 0;
+    ui.have_fp = target_getfpregs(&tg, ui.tid, &ui.fp) == 0;
     if (tg.nthreads)
         target_load_maps(&tg);
     if (ui.map_sel >= (int)tg.nmaps)
@@ -142,6 +147,10 @@ static void snapshot(void)
     if (ui.have_regs) {
         ui.old_regs = ui.regs;
         ui.have_old_regs = 1;
+    }
+    if (ui.have_fp) {
+        ui.old_fp = ui.fp;
+        ui.have_old_fp = 1;
     }
     memcpy(ui.old, ui.view, ui.view_len);
     memcpy(ui.old_ok, ui.view_ok, ui.view_len);
@@ -527,12 +536,12 @@ static const char *help_lines[] = {
     "g                 go to: 7ffd1234, rsp+20, heap, libc.so.6+1000",
     "v                 toggle hex dump / 8-byte words",
     "V                 strings view (/ search, m region, u unique, +/-)",
+    "f                 floating-point and SIMD registers (v: format)",
     "[ / ]             previous / next mapping",
     "r                 take a new snapshot (-s: reload)",
     "c / p / s         continue, pause, step (only with -s)",
     "t                 next thread",
     "q                 detach and quit",
-    "",
     "Numbers are hexadecimal. Red = changed since the last snapshot or run.",
 };
 
@@ -561,10 +570,10 @@ static void draw_panes(const char *msg)
         put(LINES - 1, 0, COLS - 1, A_BOLD, msg);
     else
         put(LINES - 1, 0, COLS - 1, A_DIM,
-            stop_mode ? "Tab pane  Enter follow  g goto  v view  V strings  "
-                        "c/p run/pause  ? help  q quit"
-                      : "Tab pane  Enter follow  g goto  v view  V strings  "
-                        "r new snapshot  ? help  q quit");
+            stop_mode ? "Tab pane  g goto  v view  V strings  f fpu/simd  "
+                        "c/p run  ? help  q quit"
+                      : "Tab pane  g goto  v view  V strings  f fpu/simd  "
+                        "r snapshot  ? help  q quit");
 }
 
 static void draw(void)
@@ -609,6 +618,9 @@ static void draw(void)
     const char *msg = ui.msg[0] ? ui.msg : tg.event;
     if (ui.strings)
         strview_draw(msg);
+    else if (ui.floats)
+        fpview_draw(ui.have_fp ? &ui.fp : NULL,
+                    ui.have_old_fp ? &ui.old_fp : NULL, msg);
     else
         draw_panes(msg);
     if (ui.help)
@@ -775,6 +787,13 @@ static void handle_key(int c)
             break; /* q, c, p, r and ? work as in the main view */
         }
     }
+    if (ui.floats) {
+        int rc = fpview_key(c);
+        if (rc >= 0) {
+            ui.floats = !rc;
+            return;
+        }
+    }
     if (tg.copy && (c == 'c' || c == 'p' || c == 's')) {
         snprintf(ui.msg, sizeof ui.msg,
                  "snapshot: r takes a new one; run with -s to control the "
@@ -782,6 +801,7 @@ static void handle_key(int c)
         return;
     }
     switch (c) {
+    case 'f': ui.floats = 1; break;
     case 'V':
         ui.strings = 1;
         strview_open(&tg, &quit_flag);
@@ -840,7 +860,7 @@ static void handle_key(int c)
         int i = thread_index();
         if (tg.nthreads) {
             ui.tid = tg.threads[(i + 1) % (int)tg.nthreads].tid;
-            ui.have_old_regs = 0;
+            ui.have_old_regs = ui.have_old_fp = 0;
             refresh_state();
         }
         break;
@@ -950,7 +970,7 @@ int main(int argc, char **argv)
             else
                 refresh_state();
             if (tg.want_run)
-                ui.have_regs = 0;
+                ui.have_regs = ui.have_fp = 0;
             dirty = 1;
         }
         if (dirty) {

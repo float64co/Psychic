@@ -258,6 +258,7 @@ int snapshot_take(struct target *t, pid_t pid,
     for (size_t i = 0; i < live.nthreads; i++) {
         struct thread *th = &live.threads[i];
         th->no_regs = target_getregs(&live, th->tid, &th->regs) != 0;
+        th->no_fp = target_getfpregs(&live, th->tid, &th->fp) != 0;
     }
     struct memcopy *c = copy_memory(&live, budget, cancel);
     int error = errno;

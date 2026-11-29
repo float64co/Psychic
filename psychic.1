@@ -177,6 +177,10 @@ Jump to the previous or next mapping.
 Open the
 .BR "STRINGS VIEW" .
 .TP
+.B f
+Open the
+.BR "FLOATING-POINT VIEW" .
+.TP
 .B c
 Continue the target.
 .TP
@@ -202,6 +206,26 @@ Any key closes it.
 .TP
 .B q
 Detach and quit.
+.SH FLOATING-POINT VIEW
+The selected thread's x87/MMX registers and control words,
+.BR mxcsr ,
+the XMM, YMM or ZMM registers, depending on what the system supports, and the
+AVX\-512 mask registers.
+Each vector register is shown 128 bits to a line, with the lowest lane on the
+left.
+Changed values are red.
+.TP
+.BR Up ", " Down ", " PgUp ", " PgDn ", " Home ", " End
+Scroll.
+.TP
+.B v
+Cycle the vector format: 64\-bit hex, f32, f64, i32, bytes.
+.TP
+.BR f ", " b ", " Esc
+Return to the main view.
+.PP
+.BR t ", " r ", " c ", " p ", " s ", " ? " and " q
+work as in the main view.
 .SH STRINGS VIEW
 A full-screen list of the strings in the target's readable memory, with the
 address, region and encoding of each.
@@ -352,7 +376,7 @@ cannot attach to a process that is already being traced by a debugger or
 .BR strace (1).
 .SH LIMITATIONS
 Only x86\-64 is supported.
-Floating-point and SIMD registers are not shown.
+AMX tile registers are not shown.
 Child processes created by
 .BR fork (2)
 are not traced.

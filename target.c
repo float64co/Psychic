@@ -367,6 +367,18 @@ int target_getregs(struct target *t, pid_t tid, struct user_regs_struct *r)
     return ptrace(PTRACE_GETREGS, tid, 0, r) == 0 ? 0 : -1;
 }
 
+int target_getfpregs(struct target *t, pid_t tid, struct fpregs *r)
+{
+    struct thread *th = target_thread(t, tid);
+    if (!th || !th->stopped)
+        return -1;
+    if (t->copy) {
+        *r = th->fp;
+        return th->no_fp ? -1 : 0;
+    }
+    return fpregs_read(tid, r);
+}
+
 void target_read(struct target *t, uint64_t addr, uint8_t *buf, uint8_t *ok,
                  size_t len)
 {

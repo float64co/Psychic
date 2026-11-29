@@ -7,6 +7,8 @@
 #include <sys/types.h>
 #include <sys/user.h>
 
+#include "fpregs.h"
+
 struct thread {
     pid_t tid;
     int stopped;      /* in a ptrace-stop: registers/memory are readable */
@@ -15,6 +17,8 @@ struct thread {
     int stepping;
     struct user_regs_struct regs; /* saved copy, snapshots only */
     int no_regs;
+    struct fpregs fp; /* saved copy, snapshots only */
+    int no_fp;
 };
 
 struct mapping {
@@ -52,6 +56,7 @@ void target_step(struct target *t, pid_t tid);
 
 struct thread *target_thread(struct target *t, pid_t tid);
 int    target_getregs(struct target *t, pid_t tid, struct user_regs_struct *r);
+int    target_getfpregs(struct target *t, pid_t tid, struct fpregs *r);
 /* Reads len bytes via PTRACE_PEEKDATA. ok[i] says whether buf[i] is valid. */
 void   target_read(struct target *t, uint64_t addr, uint8_t *buf, uint8_t *ok,
                    size_t len);

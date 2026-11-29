@@ -48,6 +48,7 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 | v | toggle hex dump / 8-byte words with pointer annotations |
 | [ ] | previous / next mapping |
 | V | strings view |
+| f | floating-point and SIMD registers |
 | c / p | continue / pause (`-s` only) |
 | s | single-step the selected thread (`-s` only) |
 | t | next thread |
@@ -58,6 +59,13 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 Go-to expressions are sums and differences of registers, mapping names and
 numbers: `rsp+20`, `rip-10`, `heap`, `libc.so.6+1000`, `7ffd12340000`.
 Numbers are always hexadecimal.
+
+## Floating-point and SIMD registers
+
+`f` shows the selected thread's x87/MMX registers, MXCSR, the XMM, YMM or ZMM
+registers (whichever the system supports) and the AVX-512 mask registers.
+`v` cycles the vector format: hex, f32, f64, i32, bytes. Arrows and PgUp/PgDn
+scroll, `t` changes thread, and `f`, `b` or Esc go back.
 
 ## Strings view
 
@@ -92,4 +100,4 @@ The signal behaviour below applies to `-s` mode.
 - A process can have only one tracer, so this will not attach alongside gdb or
   strace.
 - Child processes created by fork are not traced.
-- Floating-point and SIMD registers are not shown.
+- AMX tile registers are not shown.
