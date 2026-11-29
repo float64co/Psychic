@@ -1,0 +1,95 @@
+# psychic
+
+A curses viewer for the registers and memory of a running Linux process,
+using ptrace. x86-64 only. It never writes to the target's memory or registers.
+
+![psychic showing the registers, memory and mappings of a running process](screenshot.png)
+
+## Build and run
+
+    sudo apt install libncurses-dev
+    make
+    ./psychic PID
+    ./psychic          # choose from a list
+    ./psychic -s PID   # keep the target stopped and control it
+
+In the list, arrows (or j/k), PgUp, PgDn, Home and End move, Enter attaches,
+`a` toggles other users' processes, `r` refreshes and `q` quits. A `!` marks a
+process that runs your terminal; attaching to it needs a second Enter.
+
+You need to be the same user as the target, or root. On distributions with
+Yama (`/proc/sys/kernel/yama/ptrace_scope` = 1) attaching to a process that is
+not your child needs `sudo`.
+
+## Snapshot mode (default) and stop mode (-s)
+
+By default the target is stopped only while its registers, mappings and
+readable memory are copied, then detached. You browse the copy while the target
+runs. `r` takes a new snapshot, and differences from the last one show in red.
+The second row shows when it was taken and how long the target was paused.
+
+The pause grows with the amount of memory in use. It is not invisible: some
+system calls can return `EINTR` after being interrupted. The copy lives in
+psychic's memory and is limited to half of what is available; beyond that it is
+marked PARTIAL.
+
+With `-s`, psychic stays attached and the target stays stopped until you press
+`c`. Only this mode has continue, pause, step and crash trapping.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| Tab / Shift-Tab | switch pane (registers, memory, mappings) |
+| arrows, hjkl, PgUp, PgDn | move |
+| Enter | view address in register / follow pointer / open mapping |
+| Backspace, b | go back |
+| g | go to an address (see below) |
+| v | toggle hex dump / 8-byte words with pointer annotations |
+| [ ] | previous / next mapping |
+| V | strings view |
+| c / p | continue / pause (`-s` only) |
+| s | single-step the selected thread (`-s` only) |
+| t | next thread |
+| r | new snapshot (`-s`: reload) |
+| ? | help |
+| q | detach and quit |
+
+Go-to expressions are sums and differences of registers, mapping names and
+numbers: `rsp+20`, `rip-10`, `heap`, `libc.so.6+1000`, `7ffd12340000`.
+Numbers are always hexadecimal.
+
+## Strings view
+
+`V` scans all readable memory and lists the strings found, with address,
+region and encoding. The selected string is shown in full underneath.
+
+| Key | Action |
+|---|---|
+| arrows, PgUp, PgDn, Home, End | move; left/right scrolls long strings |
+| / | search (case-insensitive) |
+| m | region: all, heap, stack, anonymous, file data, code |
+| u | list each distinct string once, with a copy count |
+| + / - | change the minimum length (default 4, lowest 3) |
+| Enter | show the string in the memory view |
+| r | rescan |
+| V, b, Esc | back (Esc clears a search first) |
+
+It finds ASCII and UTF-8, plus UTF-16LE limited to ASCII characters. Strings
+are split at line breaks and every 4095 bytes. Other encodings, including
+UCS-4, are not detected. Expect some noise from binary data. The list is a
+list covers the current snapshot, and `r` takes a new one. With `-s` it is
+marked STALE once the target has run. Memory is bulk-read through
+`/proc/PID/mem`, which ptrace attachment permits.
+
+## Behaviour worth knowing
+
+The signal behaviour below applies to `-s` mode.
+
+- SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT and SIGTRAP pause a running target
+  so you can inspect it. The signal is delivered when you continue, step or quit.
+- Other signals are passed straight through.
+- A process can have only one tracer, so this will not attach alongside gdb or
+  strace.
+- Child processes created by fork are not traced.
+- Floating-point and SIMD registers are not shown.

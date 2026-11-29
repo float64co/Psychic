@@ -1,0 +1,971 @@
+/* psychic - a curses viewer for another process's registers and memory. */
+#define _GNU_SOURCE
+#include "snapshot.h"
+#include "strview.h"
+#include "target.h"
+#include "ui.h"
+
+#include <ctype.h>
+#include <curses.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <locale.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#ifndef __x86_64__
+#error "psychic only supports x86-64"
+#endif
+
+#define REG(n) { #n, offsetof(struct user_regs_struct, n) }
+static const struct { const char *name; size_t off; } regtab[] = {
+    REG(rip), REG(rsp), REG(rbp), REG(rax), REG(rbx), REG(rcx), REG(rdx),
+    REG(rsi), REG(rdi), REG(r8),  REG(r9),  REG(r10), REG(r11), REG(r12),
+    REG(r13), REG(r14), REG(r15), REG(eflags), REG(orig_rax),
+    REG(fs_base), REG(gs_base), REG(cs), REG(ss), REG(ds), REG(es),
+    REG(fs), REG(gs),
+};
+#define NREGS ((int)(sizeof regtab / sizeof regtab[0]))
+
+#define REGW 30          /* register pane width */
+#define MIN_COLS 80
+#define MIN_LINES 18
+#define MAX_VIEW 4096    /* most bytes the memory pane can show */
+#define HISTORY 128
+
+enum pane { P_REGS, P_MEM, P_MAPS, P_COUNT };
+
+static struct target tg;
+static int stop_mode; /* -s: stay attached and control the target */
+static volatile sig_atomic_t quit_flag;
+
+static struct {
+    enum pane focus;
+    int ptr_view;                   /* 0: hex dump, 1: 8-byte words */
+    uint64_t cursor, top;
+    uint64_t history[HISTORY];
+    int nhistory;
+    int reg_sel, reg_top;
+    int map_sel, map_top;
+    pid_t tid;
+
+    struct user_regs_struct regs, old_regs;
+    int have_regs, have_old_regs;
+
+    /* memory as it was on screen when the target last ran, to mark changes */
+    uint8_t view[MAX_VIEW], view_ok[MAX_VIEW];
+    uint8_t old[MAX_VIEW], old_ok[MAX_VIEW];
+    uint64_t view_base, old_base;
+    size_t view_len, old_len;
+
+    int mem_rows, bpr, map_rows;    /* geometry from the last draw */
+    int help;
+    int strings;                    /* showing the strings view */
+    char msg[160];
+} ui;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    quit_flag = 1;
+}
+
+static uint64_t reg_value(const struct user_regs_struct *r, int i)
+{
+    uint64_t v;
+    memcpy(&v, (const char *)r + regtab[i].off, sizeof v);
+    return v;
+}
+
+static const char *base_name(const char *path)
+{
+    const char *s = strrchr(path, '/');
+    return s ? s + 1 : path;
+}
+
+/* "libc.so.6+0x1234" (file offset) or "[stack]+0x10"; empty if unmapped. */
+static void describe(uint64_t addr, char *out, size_t len)
+{
+    const struct mapping *m = target_find_map(&tg, addr);
+    out[0] = '\0';
+    if (!m)
+        return;
+    int file = m->name[0] == '/';
+    uint64_t off = addr - m->start + (file ? m->offset : 0);
+    snprintf(out, len, "%s+0x%" PRIx64,
+             m->name[0] ? base_name(m->name) : "[anon]", off);
+}
+
+int map_color(const struct mapping *m)
+{
+    if (!m)
+        return 0;
+    if (strchr(m->perms, 'x'))
+        return COLOR_PAIR(C_CODE);
+    if (!strcmp(m->name, "[heap]"))
+        return COLOR_PAIR(C_HEAP);
+    if (!strncmp(m->name, "[stack", 6))
+        return COLOR_PAIR(C_STACK);
+    return COLOR_PAIR(C_DATA);
+}
+
+/* ---- state updates ---------------------------------------------------- */
+
+static int thread_index(void)
+{
+    for (size_t i = 0; i < tg.nthreads; i++)
+        if (tg.threads[i].tid == ui.tid)
+            return (int)i;
+    return -1;
+}
+
+static void refresh_state(void)
+{
+    if (thread_index() < 0 && tg.nthreads) {
+        ui.tid = tg.threads[0].tid;
+        ui.have_old_regs = 0;
+    }
+    ui.have_regs = target_getregs(&tg, ui.tid, &ui.regs) == 0;
+    if (tg.nthreads)
+        target_load_maps(&tg);
+    if (ui.map_sel >= (int)tg.nmaps)
+        ui.map_sel = tg.nmaps ? (int)tg.nmaps - 1 : 0;
+    tg.changed = 0;
+}
+
+/* remember what is visible so the next stop can highlight differences */
+static void snapshot(void)
+{
+    if (ui.have_regs) {
+        ui.old_regs = ui.regs;
+        ui.have_old_regs = 1;
+    }
+    memcpy(ui.old, ui.view, ui.view_len);
+    memcpy(ui.old_ok, ui.view_ok, ui.view_len);
+    ui.old_base = ui.view_base;
+    ui.old_len = ui.view_len;
+}
+
+static void jump(uint64_t addr)
+{
+    if (ui.nhistory == HISTORY) {
+        memmove(ui.history, ui.history + 1, (HISTORY - 1) * sizeof ui.history[0]);
+        ui.nhistory--;
+    }
+    ui.history[ui.nhistory++] = ui.cursor;
+    ui.cursor = addr;
+    ui.top = addr & ~(uint64_t)7;
+}
+
+static void back(void)
+{
+    if (!ui.nhistory) {
+        snprintf(ui.msg, sizeof ui.msg, "history is empty");
+        return;
+    }
+    ui.cursor = ui.history[--ui.nhistory];
+    ui.top = ui.cursor & ~(uint64_t)7;
+}
+
+/* ---- address expressions ---------------------------------------------- */
+
+/* term (('+'|'-') term)*, where a term is a register, a mapping name
+ * (heap, stack, libc.so.6, ...) or a hex number. */
+static int eval_address(const char *s, uint64_t *out)
+{
+    uint64_t total = 0;
+    int sign = 1;
+
+    for (;;) {
+        char term[256];
+        size_t n = 0;
+        while (isspace((unsigned char)*s))
+            s++;
+        /* mapping names such as ld-linux-x86-64.so.2 contain '-' */
+        while (*s && *s != '+' && !isspace((unsigned char)*s) &&
+               n < sizeof term - 1) {
+            if (*s == '-' && n) {
+                char *end;
+                term[n] = '\0';
+                strtoull(term, &end, 16);
+                int is_reg = 0;
+                for (int i = 0; i < NREGS; i++)
+                    is_reg |= !strcasecmp(term, regtab[i].name);
+                if (is_reg || !*end)
+                    break;
+            }
+            term[n++] = *s++;
+        }
+        term[n] = '\0';
+        if (!n)
+            return -1;
+
+        uint64_t v = 0;
+        int found = 0;
+        for (int i = 0; i < NREGS && !found; i++) {
+            if (!strcasecmp(term, regtab[i].name) && ui.have_regs) {
+                v = reg_value(&ui.regs, i);
+                found = 1;
+            }
+        }
+        for (size_t i = 0; i < tg.nmaps && !found; i++) {
+            const char *name = base_name(tg.maps[i].name);
+            size_t len = strlen(name);
+            int bracketed = len == n + 2 && name[0] == '[' &&
+                            !strncmp(name + 1, term, n);
+            if (len && (!strcmp(name, term) || bracketed)) {
+                v = tg.maps[i].start;
+                found = 1;
+            }
+        }
+        if (!found) {
+            char *end;
+            errno = 0;
+            v = strtoull(term, &end, 16);
+            if (*end || errno)
+                return -1;
+        }
+        total += sign > 0 ? v : -v;
+
+        while (isspace((unsigned char)*s))
+            s++;
+        if (!*s)
+            break;
+        if (*s != '+' && *s != '-')
+            return -1;
+        sign = *s++ == '+' ? 1 : -1;
+    }
+    *out = total;
+    return 0;
+}
+
+/* ---- drawing ---------------------------------------------------------- */
+
+static void put(int y, int x, int width, int attr, const char *s)
+{
+    if (width <= 0)
+        return;
+    attron(attr);
+    mvaddnstr(y, x, s, width);
+    attroff(attr);
+}
+
+static void frame(int y, int x, int h, int w, const char *title, int focused)
+{
+    int attr = focused ? COLOR_PAIR(C_TITLE) | A_BOLD : A_NORMAL;
+    attron(attr);
+    mvhline(y, x + 1, ACS_HLINE, w - 2);
+    mvhline(y + h - 1, x + 1, ACS_HLINE, w - 2);
+    mvvline(y + 1, x, ACS_VLINE, h - 2);
+    mvvline(y + 1, x + w - 1, ACS_VLINE, h - 2);
+    mvaddch(y, x, ACS_ULCORNER);
+    mvaddch(y, x + w - 1, ACS_URCORNER);
+    mvaddch(y + h - 1, x, ACS_LLCORNER);
+    mvaddch(y + h - 1, x + w - 1, ACS_LRCORNER);
+    mvprintw(y, x + 2, " %.*s ", w - 6, title);
+    attroff(attr);
+}
+
+static void draw_regs(int y, int h)
+{
+    frame(y, 0, h, REGW, "Registers", ui.focus == P_REGS);
+    int rows = h - 3; /* last inner row shows the decoded flags */
+
+    if (!ui.have_regs) {
+        put(y + 1, 2, REGW - 4, A_DIM,
+            tg.nthreads ? "(thread is running)" : "(target is gone)");
+        return;
+    }
+    if (ui.reg_sel < ui.reg_top)
+        ui.reg_top = ui.reg_sel;
+    if (ui.reg_sel >= ui.reg_top + rows)
+        ui.reg_top = ui.reg_sel - rows + 1;
+    if (ui.reg_top > NREGS - rows)
+        ui.reg_top = NREGS > rows ? NREGS - rows : 0;
+
+    for (int row = 0; row < rows && ui.reg_top + row < NREGS; row++) {
+        int i = ui.reg_top + row;
+        uint64_t v = reg_value(&ui.regs, i);
+        int changed = ui.have_old_regs && v != reg_value(&ui.old_regs, i);
+        int attr = changed ? (int)(COLOR_PAIR(C_CHANGED) | A_BOLD)
+                           : map_color(target_find_map(&tg, v));
+        if (i == ui.reg_sel)
+            attr |= ui.focus == P_REGS ? A_REVERSE : A_UNDERLINE;
+        char line[64];
+        snprintf(line, sizeof line, "%-8s %016" PRIx64 "%c", regtab[i].name, v,
+                 changed ? '*' : ' ');
+        put(y + 1 + row, 2, REGW - 3, attr, line);
+    }
+
+    static const struct { int bit; char c; } flags[] = {
+        { 0, 'C' }, { 2, 'P' }, { 4, 'A' }, { 6, 'Z' }, { 7, 'S' },
+        { 8, 'T' }, { 9, 'I' }, { 10, 'D' }, { 11, 'O' },
+    };
+    char line[64] = "flags ";
+    size_t n = strlen(line);
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+        int set = ui.regs.eflags >> flags[i].bit & 1;
+        line[n++] = set ? flags[i].c : '-';
+        line[n++] = ' ';
+    }
+    line[n] = '\0';
+    put(y + h - 2, 2, REGW - 4, A_DIM, line);
+}
+
+static int byte_changed(uint64_t addr, uint8_t val)
+{
+    uint64_t off = addr - ui.old_base;
+    return off < ui.old_len && ui.old_ok[off] && ui.old[off] != val;
+}
+
+static int byte_attr(uint64_t addr, size_t i)
+{
+    int attr = 0;
+    if (!ui.view_ok[i] || ui.view[i] == 0)
+        attr = COLOR_PAIR(C_DIM) | A_DIM;
+    if (ui.view_ok[i] && byte_changed(addr, ui.view[i]))
+        attr = COLOR_PAIR(C_CHANGED) | A_BOLD;
+    if (ui.have_regs && addr == ui.regs.rip)
+        attr = COLOR_PAIR(C_CODE) | A_BOLD | A_UNDERLINE;
+    if (ui.have_regs && addr == ui.regs.rsp)
+        attr = COLOR_PAIR(C_STACK) | A_BOLD | A_UNDERLINE;
+    if (addr == ui.cursor)
+        attr |= ui.focus == P_MEM ? A_REVERSE : A_UNDERLINE;
+    return attr;
+}
+
+static void draw_hex_row(int y, int x, int w, size_t first)
+{
+    uint64_t addr = ui.view_base + first;
+    char s[32];
+    snprintf(s, sizeof s, "%012" PRIx64, addr);
+    put(y, x, w, 0, s);
+
+    int hx = x + (int)strlen(s) + 2;
+    int ax = hx + ui.bpr * 3 + ui.bpr / 8;
+    for (int i = 0; i < ui.bpr; i++) {
+        size_t k = first + i;
+        int attr = byte_attr(addr + i, k);
+        if (ui.view_ok[k])
+            snprintf(s, sizeof s, "%02x", ui.view[k]);
+        else
+            strcpy(s, "??");
+        put(y, hx + i * 3 + i / 8, x + w - (hx + i * 3 + i / 8), attr, s);
+
+        unsigned char c = ui.view[k];
+        s[0] = !ui.view_ok[k] ? ' ' : isprint(c) ? c : '.';
+        s[1] = '\0';
+        put(y, ax + i, x + w - (ax + i), attr, s);
+    }
+}
+
+static void draw_ptr_row(int y, int x, int w, size_t first)
+{
+    uint64_t addr = ui.view_base + first, v;
+    char line[640], what[300];
+    int ok = 1, changed = 0;
+    for (int i = 0; i < 8; i++) {
+        ok &= ui.view_ok[first + i];
+        changed |= ui.view_ok[first + i] &&
+                   byte_changed(addr + i, ui.view[first + i]);
+    }
+    memcpy(&v, ui.view + first, 8);
+
+    const struct mapping *m = ok ? target_find_map(&tg, v) : NULL;
+    what[0] = '\0';
+    if (ok)
+        describe(v, what, sizeof what);
+    const char *mark = "";
+    if (ui.have_regs && addr == ui.regs.rsp)
+        mark = "<rsp>";
+    else if (ui.have_regs && addr == ui.regs.rbp)
+        mark = "<rbp>";
+    else if (ui.have_regs && addr == ui.regs.rip)
+        mark = "<rip>";
+
+    snprintf(line, sizeof line, "%012" PRIx64 "  ", addr);
+    put(y, x, w, addr == (ui.cursor & ~(uint64_t)7)
+                     ? (ui.focus == P_MEM ? A_REVERSE : A_UNDERLINE) : 0, line);
+    if (ok)
+        snprintf(line, sizeof line, "%016" PRIx64, v);
+    else
+        strcpy(line, "????????????????");
+    put(y, x + 14, w - 14,
+        changed ? (int)(COLOR_PAIR(C_CHANGED) | A_BOLD) : map_color(m), line);
+
+    snprintf(line, sizeof line, "%s%s%s%s", mark, *mark ? " " : "",
+             *what ? "-> " : "", what);
+    put(y, x + 32, w - 32, map_color(m), line);
+}
+
+static void draw_mem(int y, int x, int h, int w)
+{
+    char title[400], what[300];
+    describe(ui.cursor, what, sizeof what);
+    snprintf(title, sizeof title, "Memory [%s] %s",
+             ui.ptr_view ? "words" : "hex", *what ? what : "(unmapped)");
+    frame(y, x, h, w, title, ui.focus == P_MEM);
+
+    int inner = w - 4;
+    ui.bpr = ui.ptr_view ? 8 : (inner >= 12 + 2 + 16 * 3 + 2 + 16 ? 16 : 8);
+    ui.mem_rows = h - 4; /* separator + inspector take two rows */
+    if (ui.mem_rows > MAX_VIEW / ui.bpr)
+        ui.mem_rows = MAX_VIEW / ui.bpr;
+
+    /* keep the cursor on screen; unsigned arithmetic wraps cleanly */
+    uint64_t span = (uint64_t)ui.mem_rows * ui.bpr;
+    uint64_t row = ui.cursor & ~(uint64_t)(ui.bpr - 1);
+    ui.top &= ~(uint64_t)7;
+    if (ui.cursor - ui.top >= span)
+        ui.top = ui.cursor < ui.top ? row : row - span + ui.bpr;
+
+    ui.view_base = ui.top;
+    ui.view_len = span;
+    target_read(&tg, ui.view_base, ui.view, ui.view_ok, ui.view_len);
+
+    int readable = 0;
+    for (size_t i = 0; i < tg.nthreads; i++)
+        readable |= tg.threads[i].stopped;
+    if (!readable) {
+        put(y + 1, x + 2, inner, A_DIM,
+            tg.nthreads ? "(target is running - press p to pause)"
+                        : "(target is gone)");
+        ui.view_len = 0;
+        return;
+    }
+
+    for (int r = 0; r < ui.mem_rows; r++) {
+        if (ui.ptr_view)
+            draw_ptr_row(y + 1 + r, x + 2, inner, (size_t)r * ui.bpr);
+        else
+            draw_hex_row(y + 1 + r, x + 2, inner, (size_t)r * ui.bpr);
+    }
+
+    /* inspector: little-endian values starting at the cursor */
+    uint8_t b[8], ok[8];
+    target_read(&tg, ui.cursor, b, ok, 8);
+    int n = 0;
+    while (n < 8 && ok[n])
+        n++;
+    uint64_t q = 0;
+    memcpy(&q, b, n);
+
+    char line[256];
+    size_t len = (size_t)snprintf(line, sizeof line, "@%" PRIx64, ui.cursor);
+    if (n >= 1)
+        len += snprintf(line + len, sizeof line - len, "  u8 %u",
+                        (unsigned)(uint8_t)q);
+    if (n >= 2)
+        len += snprintf(line + len, sizeof line - len, "  u16 %u",
+                        (unsigned)(uint16_t)q);
+    if (n >= 4)
+        len += snprintf(line + len, sizeof line - len, "  i32 %" PRId32,
+                        (int32_t)q);
+    put(y + h - 3, x + 2, inner, A_BOLD, line);
+
+    if (n == 8) {
+        describe(q, what, sizeof what);
+        snprintf(title, sizeof title, "u64 0x%" PRIx64 " %s%s", q,
+                 *what ? "-> " : "", what);
+        put(y + h - 2, x + 2, inner, A_BOLD, title);
+    }
+}
+
+static void draw_maps(int y, int h, int w)
+{
+    char title[64];
+    snprintf(title, sizeof title, "Mappings (%zu)", tg.nmaps);
+    frame(y, 0, h, w, title, ui.focus == P_MAPS);
+    ui.map_rows = h - 2;
+
+    /* follow the memory cursor unless the user is browsing this pane */
+    const struct mapping *cur = target_find_map(&tg, ui.cursor);
+    if (ui.focus != P_MAPS && cur)
+        ui.map_sel = (int)(cur - tg.maps);
+
+    if (ui.map_sel < ui.map_top)
+        ui.map_top = ui.map_sel;
+    if (ui.map_sel >= ui.map_top + ui.map_rows)
+        ui.map_top = ui.map_sel - ui.map_rows + 1;
+
+    for (int r = 0; r < ui.map_rows && ui.map_top + r < (int)tg.nmaps; r++) {
+        int i = ui.map_top + r;
+        const struct mapping *m = &tg.maps[i];
+        int attr = map_color(m);
+        if (i == ui.map_sel)
+            attr |= ui.focus == P_MAPS ? A_REVERSE : A_UNDERLINE;
+        char line[512];
+        snprintf(line, sizeof line,
+                 "%c %012" PRIx64 "-%012" PRIx64 " %s %8" PRIu64 "K  %s",
+                 m == cur ? '>' : ' ', m->start, m->end, m->perms,
+                 (m->end - m->start) / 1024, m->name);
+        put(y + 1 + r, 1, w - 2, attr, line);
+    }
+}
+
+/* white-on-black badge, then blue on white to the edge */
+void draw_title(void)
+{
+    attron(COLOR_PAIR(C_BANNER));
+    mvhline(0, 0, ' ', COLS);
+    mvaddstr(0, 9, " Psychic");
+    attroff(COLOR_PAIR(C_BANNER));
+    put(0, 0, COLS, COLOR_PAIR(C_BRAND), " Float64 ");
+}
+
+static const char *help_lines[] = {
+    "Tab / Shift-Tab   switch pane",
+    "arrows, hjkl      move",
+    "PgUp / PgDn       move a screenful",
+    "Enter             registers: view memory at value",
+    "                  memory: follow 8-byte pointer at cursor",
+    "                  mappings: view start of mapping",
+    "Backspace, b      go back",
+    "g                 go to: 7ffd1234, rsp+20, heap, libc.so.6+1000",
+    "v                 toggle hex dump / 8-byte words",
+    "V                 strings view (/ search, m region, u unique, +/-)",
+    "[ / ]             previous / next mapping",
+    "r                 take a new snapshot (-s: reload)",
+    "c / p / s         continue, pause, step (only with -s)",
+    "t                 next thread",
+    "q                 detach and quit",
+    "",
+    "Numbers are hexadecimal. Red = changed since the last snapshot or run.",
+};
+
+static void draw_help(void)
+{
+    int n = (int)(sizeof help_lines / sizeof help_lines[0]);
+    int h = n + 2 > LINES ? LINES : n + 2, w = 72;
+    int y = (LINES - h) / 2, x = (COLS - w) / 2;
+    for (int i = 0; i < h; i++)
+        mvhline(y + i, x, ' ', w);
+    frame(y, x, h, w, "Help (any key closes)", 1);
+    for (int i = 0; i < h - 2; i++)
+        put(y + 1 + i, x + 2, w - 4, 0, help_lines[i]);
+}
+
+static void draw_panes(const char *msg)
+{
+    int body = LINES - 3;
+    int maps_h = body / 4 < 5 ? 5 : body / 4;
+    int top_h = body - maps_h;
+    draw_regs(2, top_h);
+    draw_mem(2, REGW, top_h, COLS - REGW);
+    draw_maps(2 + top_h, maps_h, COLS);
+
+    if (msg[0])
+        put(LINES - 1, 0, COLS - 1, A_BOLD, msg);
+    else
+        put(LINES - 1, 0, COLS - 1, A_DIM,
+            stop_mode ? "Tab pane  Enter follow  g goto  v view  V strings  "
+                        "c/p run/pause  ? help  q quit"
+                      : "Tab pane  Enter follow  g goto  v view  V strings  "
+                        "r new snapshot  ? help  q quit");
+}
+
+static void draw(void)
+{
+    erase();
+    if (COLS < MIN_COLS || LINES < MIN_LINES) {
+        mvprintw(0, 0, "terminal too small (need %dx%d); q quits",
+                 MIN_COLS, MIN_LINES);
+        refresh();
+        return;
+    }
+
+    const char *state = "paused";
+    int idx = thread_index();
+    if (!tg.nthreads)
+        state = "gone";
+    else if (idx >= 0 && tg.threads[idx].group_stop)
+        state = "job-stopped (needs SIGCONT)";
+    else if (tg.want_run)
+        state = "RUNNING";
+    else if (idx >= 0 && !tg.threads[idx].stopped)
+        state = "thread not stopped";
+
+    char taken[96];
+    if (tg.copy) {
+        char when[16];
+        strftime(when, sizeof when, "%H:%M:%S", localtime(&tg.copy->taken));
+        snprintf(taken, sizeof taken, "SNAPSHOT %s (paused %.1f ms)%s", when,
+                 tg.copy->paused_ms,
+                 tg.copy->end != UINT64_MAX ? " PARTIAL" : "");
+        state = taken;
+    }
+
+    char line[512];
+    snprintf(line, sizeof line,
+             " pid %d (%s)  thread %d [%d/%zu]  %s", (int)tg.pid,
+             tg.comm, (int)ui.tid, idx + 1, tg.nthreads, state);
+
+    draw_title();
+    put(1, 0, COLS, A_BOLD, line);
+
+    const char *msg = ui.msg[0] ? ui.msg : tg.event;
+    if (ui.strings)
+        strview_draw(msg);
+    else
+        draw_panes(msg);
+    if (ui.help)
+        draw_help();
+    refresh();
+}
+
+/* ---- input ------------------------------------------------------------ */
+
+static void prompt_goto(void)
+{
+    char buf[256] = "";
+    size_t n = 0;
+
+    while (!quit_flag) {
+        target_poll(&tg);
+        if (tg.changed)
+            refresh_state();
+        draw();
+        move(LINES - 1, 0);
+        clrtoeol();
+        printw("goto: %s", buf);
+        curs_set(1);
+        int c = getch();
+        curs_set(0);
+
+        if (c == 27)
+            return;
+        if (c == '\n' || c == '\r' || c == KEY_ENTER)
+            break;
+        if (c == KEY_BACKSPACE || c == 127 || c == 8) {
+            if (n)
+                buf[--n] = '\0';
+        } else if (c >= 32 && c < 127 && n < sizeof buf - 1) {
+            buf[n++] = (char)c;
+            buf[n] = '\0';
+        }
+    }
+    if (!n || quit_flag)
+        return;
+
+    uint64_t addr;
+    if (eval_address(buf, &addr) != 0) {
+        snprintf(ui.msg, sizeof ui.msg, "cannot parse address: %.100s", buf);
+        return;
+    }
+    jump(addr);
+    ui.focus = P_MEM;
+}
+
+static void move_by(long delta) /* delta in rows */
+{
+    if (ui.focus == P_MEM) {
+        ui.cursor += (uint64_t)(delta * ui.bpr);
+        return;
+    }
+    int *sel = ui.focus == P_REGS ? &ui.reg_sel : &ui.map_sel;
+    int count = ui.focus == P_REGS ? NREGS : (int)tg.nmaps;
+    long v = *sel + delta;
+    if (v >= count)
+        v = count - 1;
+    if (v < 0)
+        v = 0;
+    *sel = (int)v;
+}
+
+static void activate(void)
+{
+    if (ui.focus == P_REGS) {
+        if (ui.have_regs) {
+            jump(reg_value(&ui.regs, ui.reg_sel));
+            ui.focus = P_MEM;
+        }
+    } else if (ui.focus == P_MAPS) {
+        if (ui.map_sel < (int)tg.nmaps) {
+            jump(tg.maps[ui.map_sel].start);
+            ui.focus = P_MEM;
+        }
+    } else {
+        uint8_t b[8], ok[8];
+        uint64_t v;
+        uint64_t at = ui.ptr_view ? ui.cursor & ~(uint64_t)7 : ui.cursor;
+        target_read(&tg, at, b, ok, 8);
+        memcpy(&v, b, 8);
+        if (memchr(ok, 0, 8))
+            snprintf(ui.msg, sizeof ui.msg, "cannot read a pointer here");
+        else if (!target_find_map(&tg, v))
+            snprintf(ui.msg, sizeof ui.msg,
+                     "0x%" PRIx64 " does not point into mapped memory", v);
+        else
+            jump(v);
+    }
+}
+
+static void next_mapping(int dir)
+{
+    if (dir > 0) {
+        for (size_t i = 0; i < tg.nmaps; i++)
+            if (tg.maps[i].start > ui.cursor) {
+                jump(tg.maps[i].start);
+                return;
+            }
+    } else {
+        for (size_t i = tg.nmaps; i-- > 0;)
+            if (tg.maps[i].start < ui.cursor) {
+                jump(tg.maps[i].start);
+                return;
+            }
+    }
+}
+
+/* Attach and stay (-s), or copy the target and let go of it. */
+static int open_target(struct target *t, pid_t pid, char *err, size_t errlen)
+{
+    if (!stop_mode)
+        return snapshot_take(t, pid, &quit_flag, err, errlen);
+    if (target_attach(t, pid, err, errlen) == 0)
+        return 0;
+    target_detach(t);
+    return -1;
+}
+
+static void reload(void)
+{
+    if (tg.copy) {
+        struct target next;
+        char err[320];
+        if (snapshot_take(&next, tg.pid, &quit_flag, err, sizeof err) != 0) {
+            snprintf(ui.msg, sizeof ui.msg, "kept old snapshot: %.130s", err);
+            return;
+        }
+        snapshot(); /* so that differences show in red */
+        target_detach(&tg);
+        tg = next;
+    }
+    strview_stale();
+    refresh_state();
+    if (ui.strings)
+        strview_open(&tg, &quit_flag);
+}
+
+static void handle_key(int c)
+{
+    ui.msg[0] = '\0';
+    if (ui.help) {
+        ui.help = 0;
+        return;
+    }
+    if (ui.strings) {
+        uint64_t addr;
+        switch (strview_key(c, &addr)) {
+        case SV_HANDLED:
+            return;
+        case SV_CLOSE:
+            ui.strings = 0;
+            return;
+        case SV_JUMP:
+            ui.strings = 0;
+            ui.ptr_view = 0;
+            jump(addr);
+            ui.focus = P_MEM;
+            return;
+        case SV_UNHANDLED:
+            break; /* q, c, p, r and ? work as in the main view */
+        }
+    }
+    if (tg.copy && (c == 'c' || c == 'p' || c == 's')) {
+        snprintf(ui.msg, sizeof ui.msg,
+                 "snapshot: r takes a new one; run with -s to control the "
+                 "target");
+        return;
+    }
+    switch (c) {
+    case 'V':
+        ui.strings = 1;
+        strview_open(&tg, &quit_flag);
+        break;
+    case 'q': quit_flag = 1; break;
+    case '?': ui.help = 1; break;
+    case '\t': ui.focus = (ui.focus + 1) % P_COUNT; break;
+    case KEY_BTAB: ui.focus = (ui.focus + P_COUNT - 1) % P_COUNT; break;
+    case KEY_UP: case 'k': move_by(-1); break;
+    case KEY_DOWN: case 'j': move_by(1); break;
+    case KEY_PPAGE:
+        move_by(-(ui.focus == P_MAPS ? ui.map_rows : ui.mem_rows));
+        break;
+    case KEY_NPAGE:
+        move_by(ui.focus == P_MAPS ? ui.map_rows : ui.mem_rows);
+        break;
+    case KEY_LEFT: case 'h':
+        if (ui.focus == P_MEM && !ui.ptr_view)
+            ui.cursor--;
+        break;
+    case KEY_RIGHT: case 'l':
+        if (ui.focus == P_MEM && !ui.ptr_view)
+            ui.cursor++;
+        break;
+    case '\n': case '\r': case KEY_ENTER: activate(); break;
+    case KEY_BACKSPACE: case 127: case 8: case 'b': back(); break;
+    case 'g': prompt_goto(); break;
+    case 'v':
+        ui.ptr_view = !ui.ptr_view;
+        if (ui.ptr_view)
+            ui.cursor &= ~(uint64_t)7;
+        ui.top = ui.cursor & ~(uint64_t)15;
+        break;
+    case '[': next_mapping(-1); break;
+    case ']': next_mapping(1); break;
+    case 'c':
+        if (tg.nthreads && !tg.want_run) {
+            snapshot();
+            strview_stale();
+            target_continue(&tg);
+        }
+        break;
+    case 'p':
+        target_pause(&tg);
+        break;
+    case 's':
+        if (tg.want_run) {
+            snprintf(ui.msg, sizeof ui.msg, "pause first (p)");
+        } else {
+            snapshot();
+            strview_stale();
+            target_step(&tg, ui.tid);
+        }
+        break;
+    case 't': {
+        int i = thread_index();
+        if (tg.nthreads) {
+            ui.tid = tg.threads[(i + 1) % (int)tg.nthreads].tid;
+            ui.have_old_regs = 0;
+            refresh_state();
+        }
+        break;
+    }
+    case 'r': reload(); break;
+    }
+}
+
+static int start_screen(void)
+{
+    setlocale(LC_CTYPE, ""); /* so that UTF-8 strings display */
+    if (!initscr())
+        return -1;
+    cbreak();
+    noecho();
+    nonl();
+    keypad(stdscr, TRUE);
+    set_escdelay(50);
+    curs_set(0);
+    timeout(100);
+    if (has_colors()) {
+        start_color();
+        use_default_colors();
+        init_pair(C_TITLE, COLOR_CYAN, -1);
+        init_pair(C_CHANGED, COLOR_RED, -1);
+        init_pair(C_CODE, COLOR_MAGENTA, -1);
+        init_pair(C_HEAP, COLOR_GREEN, -1);
+        init_pair(C_STACK, COLOR_YELLOW, -1);
+        init_pair(C_DATA, COLOR_CYAN, -1);
+        init_pair(C_DIM, COLOR_BLUE, -1);
+        init_pair(C_BRAND, COLOR_WHITE, COLOR_BLACK);
+        init_pair(C_BANNER, COLOR_BLUE, COLOR_WHITE);
+    }
+    return 0;
+}
+
+/* Choose and attach, staying in the list until it works or the user quits.
+ * Returns 0 once attached. */
+static int attach_from_list(void)
+{
+    char err[320] = "";
+    pid_t selected = 0;
+    for (;;) {
+        pid_t pid = pick_process(stop_mode, err[0] ? err : NULL, &selected,
+                                 &quit_flag);
+        if (!pid)
+            return -1;
+        if (open_target(&tg, pid, err, sizeof err) == 0)
+            return 0;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    int arg = 1;
+    if (arg < argc && !strcmp(argv[arg], "-s")) {
+        stop_mode = 1;
+        arg++;
+    }
+    char *end = NULL;
+    long pid = arg < argc ? strtol(argv[arg], &end, 10) : 0;
+    if (argc - arg > 1 ||
+        (argc - arg == 1 && (*end || pid <= 0 || pid > 0x7fffffff))) {
+        fprintf(stderr, "usage: %s [-s] [PID]\n", argv[0]);
+        return 2;
+    }
+
+    struct sigaction sa = { .sa_handler = on_signal };
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    signal(SIGTSTP, SIG_IGN); /* don't get suspended holding the target */
+
+    /* with a PID, attach first so that errors print on the normal screen */
+    char err[320];
+    if (pid && open_target(&tg, (pid_t)pid, err, sizeof err) != 0) {
+        fprintf(stderr, "%s: %s\n", argv[0], err);
+        return 1;
+    }
+    if (start_screen() != 0) {
+        fprintf(stderr, "%s: cannot initialise terminal\n", argv[0]);
+        target_detach(&tg);
+        return 1;
+    }
+    if (!pid && attach_from_list() != 0) {
+        endwin();
+        return 0;
+    }
+
+    ui.tid = tg.pid;
+    ui.focus = P_MEM;
+    ui.bpr = 16;
+    refresh_state();
+    if (ui.have_regs)
+        ui.cursor = ui.regs.rsp;
+    else if (tg.nmaps)
+        ui.cursor = tg.maps[0].start;
+    ui.top = ui.cursor & ~(uint64_t)15;
+
+    int dirty = 1;
+    while (!quit_flag) {
+        target_poll(&tg);
+        if (tg.changed) {
+            /* a running target with frequent signals must not reload nonstop */
+            if (tg.want_run)
+                tg.changed = 0;
+            else
+                refresh_state();
+            if (tg.want_run)
+                ui.have_regs = 0;
+            dirty = 1;
+        }
+        if (dirty) {
+            draw();
+            dirty = 0;
+        }
+        int c = getch();
+        if (c != ERR) {
+            handle_key(c);
+            dirty = 1;
+        }
+    }
+
+    endwin();
+    target_detach(&tg);
+    strview_free();
+    return 0;
+}

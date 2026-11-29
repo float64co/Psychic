@@ -1,0 +1,368 @@
+.TH PSYCHIC 1 "2026-11-29" "psychic" "User Commands"
+.SH NAME
+psychic \- browse the registers and memory of a running process
+.SH SYNOPSIS
+.B psychic
+.RB [ \-s ]
+.RI [ PID ]
+.SH DESCRIPTION
+.B psychic
+is a full-screen terminal program that attaches to a running process with
+.BR ptrace (2)
+and lets you move through its registers, memory and memory mappings.
+It does not provide a way to edit the target's memory or registers.
+.PP
+By default
+.B psychic
+takes a
+.IR snapshot :
+it stops every thread, copies the registers, mappings and readable memory, and
+detaches.
+You then browse the copy while the target runs.
+.SH OPTIONS
+.TP
+.B \-s
+Stay attached.
+The target is stopped on attach until you continue it or quit, and can be
+paused and single-stepped.
+Quitting detaches from the process.
+.SH SNAPSHOTS
+The second row shows when the snapshot was taken and how long the target was
+paused for it.
+The pause grows with the amount of memory in use.
+It is not invisible to the target: some system calls can return
+.B EINTR
+after being interrupted.
+.PP
+.B r
+takes a new snapshot, and differences from the previous one are shown in red.
+If the process has gone, the old snapshot is kept.
+.PP
+The copy is limited to half of the available memory.
+If that is reached, the snapshot is marked
+.B PARTIAL
+and the rest shows as unreadable.
+.PP
+The keys
+.BR c ", " p " and " s
+and the behaviour described under
+.B SIGNALS
+for the target apply only with
+.BR \-s .
+Signals that arrive during the brief pause are delivered on detach.
+.PP
+.I PID
+may also be a thread ID, in which case the whole process containing that thread
+is attached.
+.PP
+Without
+.IR PID ,
+.B psychic
+shows a list of processes to choose from (see
+.BR "PROCESS LIST" ).
+.SH PROCESS LIST
+The list shows the process ID, user, state and command line of your own
+processes, or of all processes when run as root.
+Kernel threads, zombies and
+.B psychic
+itself are left out.
+.TP
+.BR "Up" ", " "Down" ", " k ", " j
+Move the selection.
+.TP
+.BR PgUp ", " PgDn ", " Home ", " End
+Move by a screenful, or to the first or last process.
+.TP
+.B Enter
+Attach to the selected process.
+If this fails, the reason is shown and the list stays open.
+.TP
+.B a
+Show or hide other users' processes.
+.TP
+.B r
+Refresh the list, which does not update by itself.
+.TP
+.B q
+Quit.
+.PP
+A
+.B !
+marks an ancestor of
+.BR psychic ,
+such as the shell or terminal multiplexer running it.
+With
+.BR \-s ,
+stopping one may hang the terminal, so attaching needs a second
+.BR Enter .
+.SH SCREEN
+The top row is the title bar.
+The second row shows the process ID and command name, the selected thread, its
+position among the traced threads, and the run state.
+The bottom row lists the main keys, or shows the most recent message.
+Between them are three panes.
+.TP
+.B Registers
+The general-purpose, instruction pointer, flags and segment registers of the
+selected thread.
+A register that has changed is marked with
+.BR * .
+The set flags are decoded on the last line.
+.TP
+.B Memory
+Memory around the cursor, as a hex and ASCII dump or as 8-byte words.
+The word view names the mapping and offset that each word points to, and marks
+the words at
+.BR rsp ,
+.B rbp
+and
+.BR rip .
+The last two lines decode the values starting at the cursor.
+Unreadable bytes are shown as
+.BR ?? .
+.TP
+.B Mappings
+The memory regions of the process, from
+.IR /proc/ PID /task/ TID /maps .
+A
+.B >
+marks the region containing the memory cursor.
+.PP
+The terminal must be at least 80 columns by 18 lines.
+.SS Colors
+Red marks values that have changed since the target was last continued or
+stepped.
+Pointers are colored by the region they point into: magenta for executable
+code, green for the heap, yellow for the stack and cyan for any other mapping.
+In the hex dump, the bytes at
+.B rip
+and
+.B rsp
+are underlined, and zero or unreadable bytes are dimmed.
+.SH KEYS
+.TP
+.BR Tab ", " Shift\-Tab
+Switch to the next or previous pane.
+.TP
+.BR "Up" ", " "Down" ", " k ", " j
+Move up or down.
+.TP
+.BR "Left" ", " "Right" ", " h ", " l
+Move one byte left or right (hex dump only).
+.TP
+.BR PgUp ", " PgDn
+Move one screenful.
+.TP
+.B Enter
+In the registers pane, view memory at the register's value.
+In the memory pane, follow the 8-byte pointer at the cursor.
+In the mappings pane, view the start of the region.
+.TP
+.BR Backspace ", " b
+Return to the position before the last jump.
+.TP
+.B g
+Go to an address (see
+.BR "ADDRESS EXPRESSIONS" ).
+.B Esc
+cancels.
+.TP
+.B v
+Toggle between the hex dump and the word view.
+.TP
+.BR [ ", " ]
+Jump to the previous or next mapping.
+.TP
+.B V
+Open the
+.BR "STRINGS VIEW" .
+.TP
+.B c
+Continue the target.
+.TP
+.B p
+Pause the target.
+.TP
+.B s
+Single-step one instruction in the selected thread.
+The target must be paused.
+.TP
+.B t
+Select the next thread.
+.TP
+.B r
+Take a new snapshot.
+With
+.BR \-s ,
+reload registers and mappings.
+.TP
+.B ?
+Show help.
+Any key closes it.
+.TP
+.B q
+Detach and quit.
+.SH STRINGS VIEW
+A full-screen list of the strings in the target's readable memory, with the
+address, region and encoding of each.
+The selected string is shown wrapped underneath.
+The target must be paused to scan it.
+The list is a snapshot, marked
+.B STALE
+once the target has run.
+.TP
+.BR Up ", " Down ", " k ", " j ", " PgUp ", " PgDn ", " Home ", " End
+Move the selection.
+.TP
+.BR Left ", " Right ", " h ", " l
+Scroll long strings sideways.
+.TP
+.B /
+Search, ignoring case.
+.B Enter
+keeps the search and
+.B Esc
+clears it.
+.TP
+.B m
+Cycle the region filter: all, heap, stack, anonymous, file data, code.
+.TP
+.B u
+List each distinct string once, with its number of copies.
+.TP
+.BR + ", " \-
+Raise or lower the minimum length in characters (default 4, lowest 3).
+.TP
+.B Enter
+Show the selected string in the memory view.
+.TP
+.B r
+Take a new snapshot and scan it (with
+.BR \-s ,
+rescan).
+.TP
+.BR V ", " b ", " Esc
+Return to the main view.
+.B Esc
+clears a search first.
+.PP
+.BR c ", " p ", " ? " and " q
+work as in the main view.
+.PP
+ASCII and UTF-8 strings are found, and UTF-16LE strings made of ASCII
+characters.
+Other encodings, including UCS-4, are not.
+Strings are split at line breaks and every 4095 bytes, and binary data produces
+some false matches.
+Device mappings are not read.
+A very large scan can be cancelled with
+.BR Esc .
+Unlike the memory view, the scan reads
+.IR /proc/ PID /task/ TID /mem .
+.SH ADDRESS EXPRESSIONS
+An expression is one or more terms joined by
+.B +
+or
+.BR \- ,
+evaluated from left to right.
+A term is one of the following.
+.TP
+.I register
+A register name such as
+.B rsp
+or
+.BR rip ,
+taken from the selected thread, which must be stopped.
+.TP
+.I mapping
+The start of the first region with this name:
+.BR heap ,
+.BR stack ,
+or the file name of a mapped file such as
+.BR libc.so.6 .
+.TP
+.I number
+A hexadecimal number, with or without a leading
+.BR 0x .
+There is no decimal notation.
+.PP
+Examples:
+.PP
+.RS
+.nf
+rsp+20
+rip\-10
+heap
+libc.so.6+1000
+7ffd12340000
+.fi
+.RE
+.SH SIGNALS
+.SS Signals sent to the target
+If a running target receives
+.BR SIGSEGV ,
+.BR SIGBUS ,
+.BR SIGILL ,
+.BR SIGFPE ,
+.B SIGABRT
+or
+.BR SIGTRAP ,
+.B psychic
+pauses it so that it can be inspected.
+The signal is delivered when the target is continued, stepped or detached,
+which may kill it.
+Other signals are passed through while the target is running.
+.PP
+A target stopped by job control is shown as
+.B job\-stopped
+and stays stopped until it receives
+.BR SIGCONT .
+.SS Signals sent to psychic
+.BR SIGINT ,
+.B SIGTERM
+and
+.B SIGHUP
+make
+.B psychic
+detach and exit.
+.B SIGTSTP
+is ignored, so that
+.B psychic
+is not suspended while it holds the target.
+.SH EXIT STATUS
+.TP
+.B 0
+Normal exit, including quitting from the process list.
+.TP
+.B 1
+The process does not exist or could not be attached, or the terminal could not
+be initialized.
+.TP
+.B 2
+Usage error.
+.SH PERMISSIONS
+You must normally be the same user as the target, or root.
+The Yama security module may restrict this further: see
+.I /proc/sys/kernel/yama/ptrace_scope
+and
+.BR ptrace (2).
+A process can have only one tracer, so
+.B psychic
+cannot attach to a process that is already being traced by a debugger or
+.BR strace (1).
+.SH LIMITATIONS
+Only x86\-64 is supported.
+Floating-point and SIMD registers are not shown.
+Child processes created by
+.BR fork (2)
+are not traced.
+Memory can be read only while at least one thread is stopped.
+Some regions, such as
+.BR [vvar] ,
+may be unreadable.
+.SH SEE ALSO
+.BR gdb (1),
+.BR strace (1),
+.BR ptrace (2),
+.BR proc (5),
+.BR signal (7)
