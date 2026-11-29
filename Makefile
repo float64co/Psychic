@@ -28,7 +28,37 @@ install: psychic psychic.1
 	install -Dm755 psychic $(DESTDIR)$(BINDIR)/psychic
 	install -Dm644 psychic.1 $(DESTDIR)$(MANDIR)/man1/psychic.1
 
+# Tests. The library tests are built apart from the program, with sanitizers
+# (make test SANITIZE= turns those off).
+SANITIZE   ?= -fsanitize=address,undefined
+TEST_FLAGS  = -O1 -g -Wall -Wextra -I.
+CORE        = target.c snapshot.c symbols.c disasm.c unwind.c scan.c fpregs.c
+T           = tests/build
+TARGETS     = $T/t_state $T/t_spin $T/t_elf $T/t_elf.text $T/t_elf.dynsym \
+              $T/t_elf.moved
+
+test: $T/run $(TARGETS) psychic
+	$T/run $T
+	tests/ui.sh ./psychic $T/t_state
+
+$T/run: tests/run.c $(CORE) $(wildcard *.h) | $T
+	$(CC) $(TEST_FLAGS) $(SANITIZE) -o $@ tests/run.c $(CORE) -lcapstone
+
+# the targets need exactly these options, whatever CFLAGS says
+$T/t_state: tests/t_state.c | $T
+	$(CC) -O2 -fomit-frame-pointer -pthread -o $@ $<
+$T/t_spin: tests/t_spin.c | $T
+	$(CC) -O1 -o $@ $<
+$T/t_elf: tests/t_elf.c | $T
+	$(CC) -O1 -fno-pie -no-pie -o $@ $<
+$T/t_elf.%: $T/t_elf tests/tamper.py
+	python3 -I tests/tamper.py $< $@ $*
+
+$T:
+	mkdir -p $@
+
 clean:
 	rm -f psychic *.o
+	rm -rf $T
 
-.PHONY: install clean
+.PHONY: install clean test

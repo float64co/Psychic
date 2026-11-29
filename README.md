@@ -25,6 +25,14 @@ To install the program to `/usr/bin` and the man page to `/usr/share/man`:
 
 Use `PREFIX=/usr/local` to install under `/usr/local` instead.
 
+To run the tests:
+
+    make test
+
+They need python3, and tmux for the interface check, which is skipped without it
+or where Yama forbids attaching to a process that is not a child. They only
+attach to processes they start themselves.
+
 You need to be the same user as the target, or root. On distributions with
 Yama (`/proc/sys/kernel/yama/ptrace_scope` = 1) attaching to a process that is
 not your child needs `sudo`.

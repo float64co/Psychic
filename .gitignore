@@ -1,0 +1,3 @@
+*.o
+/psychic
+/tests/build/
