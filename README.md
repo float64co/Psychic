@@ -7,7 +7,7 @@ using ptrace. x86-64 only. It never writes to the target's memory or registers.
 
 ## Build and run
 
-    sudo apt install libncurses-dev
+    sudo apt install libncurses-dev libcapstone-dev
     make
     ./psychic PID
     ./psychic          # choose from a list
@@ -51,7 +51,9 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 | Enter | view address in register / follow pointer / open mapping |
 | Backspace, b | go back |
 | g | go to an address (see below) |
-| w | toggle hex dump / 8-byte words with pointer annotations |
+| w | cycle hex dump / 8-byte words / disassembly |
+| d | disassemble at rip |
+| T | call stacks of all threads |
 | [ ] | previous / next mapping |
 | v, V | strings view |
 | f | floating-point and SIMD registers |
@@ -63,8 +65,27 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 | q | detach and quit |
 
 Go-to expressions are sums and differences of registers, mapping names and
-numbers: `rsp+20`, `rip-10`, `heap`, `libc.so.6+1000`, `7ffd12340000`.
-Numbers are always hexadecimal.
+numbers: `rsp+20`, `rip-10`, `heap`, `libc.so.6+1000`, `main+1a`, `7ffd12340000`.
+Numbers are always hexadecimal, so a symbol that looks like one (`add`) is read
+as a number.
+
+## Disassembly, symbols and call stacks
+
+The memory pane's code view (`w`, or `d` to start at rip) shows Intel-syntax
+disassembly of the bytes actually in memory, so JIT-generated and patched code
+appears as it is. Calls, jumps and rip-relative operands are annotated with
+symbol names, `name@plt` imports or the string they point to. Enter follows
+them and `b` returns. Opening an address in executable memory shows it as code.
+
+`T` lists every thread's call stack. Enter on a frame selects that thread and
+shows its code. Stacks come from the unwind tables in `.eh_frame`; frames
+marked `?` were guessed by following rbp. Inlined functions are not listed.
+
+Names come from the `.symtab` and `.dynsym` tables of the mapped files. A
+stripped library only has its exported names, so private functions appear as
+file plus offset. Separate debug files are not read and C++ names are not
+demangled. Instruction boundaries before an address with no known function are
+a best guess.
 
 ## Floating-point and SIMD registers
 

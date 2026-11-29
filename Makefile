@@ -1,11 +1,12 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -g -Wall -Wextra
-LDLIBS  ?= -lncursesw -ltinfo
+LDLIBS  ?= -lncursesw -ltinfo -lcapstone
 PREFIX  ?= /usr
 BINDIR  ?= $(PREFIX)/bin
 MANDIR  ?= $(PREFIX)/share/man
 
-psychic: main.o target.o picker.o scan.o strview.o snapshot.o fpregs.o fpview.o
+psychic: main.o target.o picker.o scan.o strview.o snapshot.o fpregs.o fpview.o \
+         symbols.o disasm.o unwind.o stackview.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 main.o target.o picker.o scan.o strview.o snapshot.o: target.h
@@ -14,6 +15,12 @@ main.o picker.o strview.o fpview.o: ui.h
 main.o target.o picker.o scan.o strview.o snapshot.o fpview.o fpregs.o: fpregs.h
 main.o fpview.o: fpview.h
 fpview.o: target.h
+main.o symbols.o disasm.o unwind.o stackview.o: target.h fpregs.h
+main.o symbols.o disasm.o unwind.o stackview.o: symbols.h
+main.o disasm.o: disasm.h
+unwind.o stackview.o: unwind.h
+main.o stackview.o: stackview.h
+stackview.o: ui.h
 scan.o strview.o: scan.h
 main.o strview.o: strview.h
 

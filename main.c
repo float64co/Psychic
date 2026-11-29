@@ -1,5 +1,8 @@
 /* psychic - a curses viewer for another process's registers and memory. */
 #define _GNU_SOURCE
+#include "disasm.h"
+#include "stackview.h"
+#include "symbols.h"
 #include "fpview.h"
 #include "snapshot.h"
 #include "strview.h"
@@ -38,6 +41,7 @@ static const struct { const char *name; size_t off; } regtab[] = {
 #define HISTORY 128
 
 enum pane { P_REGS, P_MEM, P_MAPS, P_COUNT };
+enum mem_mode { M_HEX, M_WORDS, M_CODE, M_COUNT };
 
 static struct target tg;
 static int stop_mode; /* -s: stay attached and control the target */
@@ -45,9 +49,17 @@ static volatile sig_atomic_t quit_flag;
 
 static struct {
     enum pane focus;
-    int ptr_view;                   /* 0: hex dump, 1: 8-byte words */
+    enum mem_mode mode;             /* what the memory pane shows */
     uint64_t cursor, top;
-    uint64_t history[HISTORY];
+    uint64_t code_top;              /* first instruction on screen */
+    uint64_t data_cursor;           /* to return to when leaving code */
+    int have_data_cursor;
+    uint64_t last_rip;
+    int stacks;                     /* showing the call stack view */
+    struct {
+        uint64_t cursor;
+        enum mem_mode mode;
+    } history[HISTORY];
     int nhistory;
     int reg_sel, reg_top;
     int map_sel, map_top;
@@ -90,17 +102,15 @@ static const char *base_name(const char *path)
     return s ? s + 1 : path;
 }
 
-/* "libc.so.6+0x1234" (file offset) or "[stack]+0x10"; empty if unmapped. */
 static void describe(uint64_t addr, char *out, size_t len)
 {
+    sym_describe(&tg, addr, out, len);
+}
+
+static int executable(uint64_t addr)
+{
     const struct mapping *m = target_find_map(&tg, addr);
-    out[0] = '\0';
-    if (!m)
-        return;
-    int file = m->name[0] == '/';
-    uint64_t off = addr - m->start + (file ? m->offset : 0);
-    snprintf(out, len, "%s+0x%" PRIx64,
-             m->name[0] ? base_name(m->name) : "[anon]", off);
+    return m && strchr(m->perms, 'x');
 }
 
 int map_color(const struct mapping *m)
@@ -134,8 +144,15 @@ static void refresh_state(void)
     }
     ui.have_regs = target_getregs(&tg, ui.tid, &ui.regs) == 0;
     ui.have_fp = target_getfpregs(&tg, ui.tid, &ui.fp) == 0;
-    if (tg.nthreads)
+    if (tg.nthreads) {
         target_load_maps(&tg);
+        sym_maps_changed();
+    }
+    if (ui.have_regs) { /* the code view follows rip as it moves */
+        if (ui.mode == M_CODE && ui.cursor == ui.last_rip)
+            ui.cursor = ui.regs.rip;
+        ui.last_rip = ui.regs.rip;
+    }
     if (ui.map_sel >= (int)tg.nmaps)
         ui.map_sel = tg.nmaps ? (int)tg.nmaps - 1 : 0;
     tg.changed = 0;
@@ -158,15 +175,25 @@ static void snapshot(void)
     ui.old_len = ui.view_len;
 }
 
-static void jump(uint64_t addr)
+static void jump_as(uint64_t addr, enum mem_mode mode)
 {
     if (ui.nhistory == HISTORY) {
         memmove(ui.history, ui.history + 1, (HISTORY - 1) * sizeof ui.history[0]);
         ui.nhistory--;
     }
-    ui.history[ui.nhistory++] = ui.cursor;
-    ui.cursor = addr;
+    ui.history[ui.nhistory].cursor = ui.cursor;
+    ui.history[ui.nhistory++].mode = ui.mode;
+    ui.mode = mode;
+    ui.cursor = mode == M_WORDS ? addr & ~(uint64_t)7 : addr;
     ui.top = addr & ~(uint64_t)7;
+    ui.have_data_cursor = 0;
+}
+
+/* code is shown as code, anything else as data */
+static void jump(uint64_t addr)
+{
+    enum mem_mode mode = ui.mode == M_CODE ? M_HEX : ui.mode;
+    jump_as(addr, executable(addr) ? M_CODE : mode);
 }
 
 static void back(void)
@@ -175,8 +202,31 @@ static void back(void)
         snprintf(ui.msg, sizeof ui.msg, "history is empty");
         return;
     }
-    ui.cursor = ui.history[--ui.nhistory];
+    ui.cursor = ui.history[--ui.nhistory].cursor;
+    ui.mode = ui.history[ui.nhistory].mode;
     ui.top = ui.cursor & ~(uint64_t)7;
+}
+
+static void cycle_mode(void)
+{
+    if (ui.mode == M_HEX) {
+        ui.mode = M_WORDS;
+        ui.cursor &= ~(uint64_t)7;
+    } else if (ui.mode == M_WORDS) {
+        ui.mode = M_CODE;
+        /* disassembling data is useless: show the code being executed */
+        if (!executable(ui.cursor) && ui.have_regs) {
+            ui.data_cursor = ui.cursor;
+            ui.have_data_cursor = 1;
+            ui.cursor = ui.regs.rip;
+        }
+    } else {
+        ui.mode = M_HEX;
+        if (ui.have_data_cursor)
+            ui.cursor = ui.data_cursor;
+        ui.have_data_cursor = 0;
+    }
+    ui.top = ui.cursor & ~(uint64_t)15;
 }
 
 /* ---- address expressions ---------------------------------------------- */
@@ -203,7 +253,8 @@ static int eval_address(const char *s, uint64_t *out)
                 int is_reg = 0;
                 for (int i = 0; i < NREGS; i++)
                     is_reg |= !strcasecmp(term, regtab[i].name);
-                if (is_reg || !*end)
+                uint64_t unused;
+                if (is_reg || !*end || sym_find(&tg, term, &unused) == 0)
                     break;
             }
             term[n++] = *s++;
@@ -234,7 +285,7 @@ static int eval_address(const char *s, uint64_t *out)
             char *end;
             errno = 0;
             v = strtoull(term, &end, 16);
-            if (*end || errno)
+            if ((*end || errno) && sym_find(&tg, term, &v) != 0)
                 return -1;
         }
         total += sign > 0 ? v : -v;
@@ -410,22 +461,101 @@ static void draw_ptr_row(int y, int x, int w, size_t first)
     put(y, x + 32, w - 32, map_color(m), line);
 }
 
+/* Moves code_top so that the cursor's instruction is on screen. */
+static void scroll_code(int rows)
+{
+    uint64_t a = ui.code_top, last_top = ui.code_top;
+    struct insn in;
+
+    if (ui.cursor >= a && ui.cursor - a < (uint64_t)rows * 32) {
+        for (int i = 0; i < rows * 2 && a <= ui.cursor; i++) {
+            if (a == ui.cursor) {
+                /* scroll down just far enough */
+                for (; i >= rows; i--) {
+                    dis_one(&tg, last_top, &in, 0);
+                    last_top += in.len;
+                }
+                ui.code_top = last_top;
+                return;
+            }
+            dis_one(&tg, a, &in, 0);
+            a += in.len;
+        }
+    }
+    /* far away or out of step: leave some context above the cursor */
+    ui.code_top = dis_back(&tg, ui.cursor, rows / 3);
+}
+
+static void draw_code(int y, int x, int w, int rows)
+{
+    scroll_code(rows);
+    uint64_t a = ui.code_top;
+    for (int r = 0; r < rows; r++) {
+        struct insn in;
+        dis_one(&tg, a, &in, 1);
+        int at_rip = ui.have_regs && a == ui.regs.rip;
+        int attr = at_rip ? (int)(COLOR_PAIR(C_CODE) | A_BOLD) : (int)A_NORMAL;
+        if (a == ui.cursor)
+            attr |= ui.focus == P_MEM ? A_REVERSE : A_UNDERLINE;
+
+        char line[512];
+        snprintf(line, sizeof line, "%c%012" PRIx64 "  %s", at_rip ? '>' : ' ',
+                 a, in.text);
+        put(y + r, x, w, attr, line);
+        int used = (int)strlen(line) + 2;
+        if (in.note[0] && used < w) {
+            snprintf(line, sizeof line, "; %s", in.note);
+            /* line notes up where there is room */
+            if (used < 46 && 46 + 12 < w)
+                used = 46;
+            put(y + r, x + used, w - used, COLOR_PAIR(C_DATA), line);
+        }
+        a += in.len;
+    }
+}
+
 static void draw_mem(int y, int x, int h, int w)
 {
     char title[400], what[300];
     describe(ui.cursor, what, sizeof what);
-    snprintf(title, sizeof title, "Memory [%s] %s",
-             ui.ptr_view ? "words" : "hex", *what ? what : "(unmapped)");
+    static const char *modes[] = { "hex", "words", "code" };
+    snprintf(title, sizeof title, "Memory [%s] %s", modes[ui.mode],
+             *what ? what : "(unmapped)");
     frame(y, x, h, w, title, ui.focus == P_MEM);
 
     int inner = w - 4;
-    ui.bpr = ui.ptr_view ? 8 : (inner >= 12 + 2 + 16 * 3 + 2 + 16 ? 16 : 8);
+    ui.bpr = ui.mode == M_WORDS ? 8
+             : (inner >= 12 + 2 + 16 * 3 + 2 + 16 ? 16 : 8);
     ui.mem_rows = h - 4; /* separator + inspector take two rows */
     if (ui.mem_rows > MAX_VIEW / ui.bpr)
         ui.mem_rows = MAX_VIEW / ui.bpr;
 
     /* keep the cursor on screen; unsigned arithmetic wraps cleanly */
     uint64_t span = (uint64_t)ui.mem_rows * ui.bpr;
+    if (ui.mode == M_CODE) {
+        int stopped = 0;
+        for (size_t i = 0; i < tg.nthreads; i++)
+            stopped |= tg.threads[i].stopped;
+        if (!stopped) {
+            put(y + 1, x + 2, inner, A_DIM,
+                tg.nthreads ? "(target is running - press p to pause)"
+                            : "(target is gone)");
+            return;
+        }
+        draw_code(y + 1, x + 2, inner, ui.mem_rows);
+
+        /* the selected instruction: its bytes, and the note in full */
+        struct insn in;
+        dis_one(&tg, ui.cursor, &in, 1);
+        char line[300];
+        size_t n = 0;
+        for (int i = 0; i < in.len && n < sizeof line - 4; i++)
+            n += snprintf(line + n, sizeof line - n, "%02x ", in.bytes[i]);
+        put(y + h - 3, x + 2, inner, A_BOLD, line);
+        put(y + h - 2, x + 2, inner, A_BOLD, in.note);
+        ui.view_len = 0;
+        return;
+    }
     uint64_t row = ui.cursor & ~(uint64_t)(ui.bpr - 1);
     ui.top &= ~(uint64_t)7;
     if (ui.cursor - ui.top >= span)
@@ -447,7 +577,7 @@ static void draw_mem(int y, int x, int h, int w)
     }
 
     for (int r = 0; r < ui.mem_rows; r++) {
-        if (ui.ptr_view)
+        if (ui.mode == M_WORDS)
             draw_ptr_row(y + 1 + r, x + 2, inner, (size_t)r * ui.bpr);
         else
             draw_hex_row(y + 1 + r, x + 2, inner, (size_t)r * ui.bpr);
@@ -527,22 +657,21 @@ void draw_title(void)
 
 static const char *help_lines[] = {
     "Tab / Shift-Tab   switch pane",
-    "arrows, hjkl      move",
-    "PgUp / PgDn       move a screenful",
-    "Enter             registers: view memory at value",
-    "                  memory: follow 8-byte pointer at cursor",
-    "                  mappings: view start of mapping",
+    "arrows hjkl PgUp  move",
+    "Enter             open register value / mapping, follow pointer,",
+    "                  call, jump or data reference",
     "Backspace, b      go back",
-    "g                 go to: 7ffd1234, rsp+20, heap, libc.so.6+1000",
-    "w                 toggle hex dump / 8-byte words",
+    "g                 go to: 7ffd1234, rsp+20, heap, main+1a",
+    "w                 cycle hex dump / 8-byte words / disassembly",
+    "d                 disassemble at rip",
+    "T                 call stacks of all threads",
     "v, V              strings view (/ search, m region, u unique, +/-)",
     "f                 floating-point and SIMD registers (w: format)",
     "[ / ]             previous / next mapping",
     "r                 take a new snapshot (-s: reload)",
     "c / p / s         continue, pause, step (only with -s)",
-    "t                 next thread",
-    "q                 detach and quit",
-    "Numbers are hexadecimal. Red = changed since the last snapshot or run.",
+    "t / q             next thread / detach and quit",
+    "Numbers are hexadecimal. Red: changed since last snapshot or run.",
 };
 
 static void draw_help(void)
@@ -566,14 +695,25 @@ static void draw_panes(const char *msg)
     draw_mem(2, REGW, top_h, COLS - REGW);
     draw_maps(2 + top_h, maps_h, COLS);
 
+    char hint[400];
+    if (!msg[0] && ui.focus == P_REGS && ui.have_regs) {
+        char what[300];
+        describe(reg_value(&ui.regs, ui.reg_sel), what, sizeof what);
+        if (what[0]) {
+            snprintf(hint, sizeof hint, "%s -> %s", regtab[ui.reg_sel].name,
+                     what);
+            msg = hint;
+        }
+    }
+
     if (msg[0])
         put(LINES - 1, 0, COLS - 1, A_BOLD, msg);
     else
         put(LINES - 1, 0, COLS - 1, A_DIM,
-            stop_mode ? "Tab pane  g goto  w words  v strings  f fpu/simd  "
-                        "c/p run  ? help  q quit"
-                      : "Tab pane  g goto  w words  v strings  f fpu/simd  "
-                        "r snapshot  ? help  q quit");
+            stop_mode ? "g goto  w view  d code  T stacks  v strings  f fpu  "
+                        "c/p/s run  ? help  q"
+                      : "g goto  w view  d code  T stacks  v strings  f fpu  "
+                        "r snap  ? help  q");
 }
 
 static void draw(void)
@@ -618,6 +758,8 @@ static void draw(void)
     const char *msg = ui.msg[0] ? ui.msg : tg.event;
     if (ui.strings)
         strview_draw(msg);
+    else if (ui.stacks)
+        stackview_draw(msg);
     else if (ui.floats)
         fpview_draw(ui.have_fp ? &ui.fp : NULL,
                     ui.have_old_fp ? &ui.old_fp : NULL, msg);
@@ -673,6 +815,20 @@ static void prompt_goto(void)
 
 static void move_by(long delta) /* delta in rows */
 {
+    if (ui.focus == P_MEM && ui.mode == M_CODE) {
+        if (delta < 0) {
+            uint64_t to = dis_back(&tg, ui.cursor, (int)-delta);
+            /* inside an instruction there is nothing to step back to */
+            ui.cursor = to != ui.cursor ? to : ui.cursor - 1;
+        } else {
+            struct insn in;
+            while (delta--) {
+                dis_one(&tg, ui.cursor, &in, 0);
+                ui.cursor += in.len;
+            }
+        }
+        return;
+    }
     if (ui.focus == P_MEM) {
         ui.cursor += (uint64_t)(delta * ui.bpr);
         return;
@@ -702,7 +858,20 @@ static void activate(void)
     } else {
         uint8_t b[8], ok[8];
         uint64_t v;
-        uint64_t at = ui.ptr_view ? ui.cursor & ~(uint64_t)7 : ui.cursor;
+        if (ui.mode == M_CODE) {
+            struct insn in;
+            dis_one(&tg, ui.cursor, &in, 1);
+            if (in.has_target)
+                jump_as(in.target, M_CODE);
+            else if (in.has_ref && target_find_map(&tg, in.ref))
+                jump(in.ref);
+            else
+                snprintf(ui.msg, sizeof ui.msg,
+                         "nothing to follow in this instruction");
+            return;
+        }
+        uint64_t at = ui.mode == M_WORDS ? ui.cursor & ~(uint64_t)7
+                                         : ui.cursor;
         target_read(&tg, at, b, ok, 8);
         memcpy(&v, b, 8);
         if (memchr(ok, 0, 8))
@@ -757,9 +926,12 @@ static void reload(void)
         tg = next;
     }
     strview_stale();
+    sym_maps_changed();
     refresh_state();
     if (ui.strings)
         strview_open(&tg, &quit_flag);
+    if (ui.stacks)
+        stackview_open(&tg, ui.tid);
 }
 
 static void handle_key(int c)
@@ -779,12 +951,29 @@ static void handle_key(int c)
             return;
         case SV_JUMP:
             ui.strings = 0;
-            ui.ptr_view = 0;
-            jump(addr);
+            jump_as(addr, M_HEX);
             ui.focus = P_MEM;
             return;
         case SV_UNHANDLED:
             break; /* q, c, p, r and ? work as in the main view */
+        }
+    }
+    if (ui.stacks) {
+        pid_t tid;
+        uint64_t pc;
+        int rc = stackview_key(c, &tid, &pc);
+        if (rc == 2) { /* show that frame's code in the main view */
+            if (tid != ui.tid) {
+                ui.tid = tid;
+                ui.have_old_regs = ui.have_old_fp = 0;
+                refresh_state();
+            }
+            jump_as(pc, M_CODE);
+            ui.focus = P_MEM;
+        }
+        if (rc >= 0) {
+            ui.stacks = !rc;
+            return;
         }
     }
     if (ui.floats) {
@@ -801,9 +990,12 @@ static void handle_key(int c)
         return;
     }
     switch (c) {
-    case 'f': ui.floats = 1; break;
+    case 'f':
+        ui.stacks = 0;
+        ui.floats = 1;
+        break;
     case 'v': case 'V':
-        ui.floats = 0;
+        ui.floats = ui.stacks = 0;
         ui.strings = 1;
         strview_open(&tg, &quit_flag);
         break;
@@ -820,21 +1012,30 @@ static void handle_key(int c)
         move_by(ui.focus == P_MAPS ? ui.map_rows : ui.mem_rows);
         break;
     case KEY_LEFT: case 'h':
-        if (ui.focus == P_MEM && !ui.ptr_view)
+        if (ui.focus == P_MEM && ui.mode == M_HEX)
             ui.cursor--;
         break;
     case KEY_RIGHT: case 'l':
-        if (ui.focus == P_MEM && !ui.ptr_view)
+        if (ui.focus == P_MEM && ui.mode == M_HEX)
             ui.cursor++;
         break;
     case '\n': case '\r': case KEY_ENTER: activate(); break;
     case KEY_BACKSPACE: case 127: case 8: case 'b': back(); break;
     case 'g': prompt_goto(); break;
-    case 'w':
-        ui.ptr_view = !ui.ptr_view;
-        if (ui.ptr_view)
-            ui.cursor &= ~(uint64_t)7;
-        ui.top = ui.cursor & ~(uint64_t)15;
+    case 'w': cycle_mode(); break;
+    case 'd':
+        ui.floats = ui.stacks = ui.strings = 0;
+        if (ui.have_regs) {
+            jump_as(ui.regs.rip, M_CODE);
+            ui.focus = P_MEM;
+        } else {
+            snprintf(ui.msg, sizeof ui.msg, "registers are not available");
+        }
+        break;
+    case 'T':
+        ui.floats = ui.strings = 0;
+        ui.stacks = 1;
+        stackview_open(&tg, ui.tid);
         break;
     case '[': next_mapping(-1); break;
     case ']': next_mapping(1); break;
@@ -992,5 +1193,7 @@ int main(int argc, char **argv)
     endwin();
     target_detach(&tg);
     strview_free();
+    sym_free();
+    dis_close();
     return 0;
 }

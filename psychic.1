@@ -168,7 +168,15 @@ Go to an address (see
 cancels.
 .TP
 .B w
-Toggle between the hex dump and the word view.
+Cycle the memory pane: hex dump, words, disassembly.
+.TP
+.B d
+Disassemble at
+.BR rip .
+.TP
+.B T
+Show the
+.BR "CALL STACKS" .
 .TP
 .BR [ ", " ]
 Jump to the previous or next mapping.
@@ -206,6 +214,44 @@ Any key closes it.
 .TP
 .B q
 Detach and quit.
+.SH DISASSEMBLY
+The code view of the memory pane disassembles the bytes in memory, in Intel
+syntax.
+.B >
+marks the instruction at
+.BR rip .
+Calls, jumps and
+.BR rip \-relative
+operands are annotated with symbols, imported function names or strings.
+.B Enter
+follows the destination or reference, and
+.B b
+returns.
+Up and down move by instruction.
+x86 cannot be reliably decoded backwards, so instructions shown before an
+address that is in no known function are a best guess.
+Opening an address in executable memory shows it as code.
+.PP
+Symbols come from the
+.B .symtab
+and
+.B .dynsym
+sections of mapped files.
+Separate debug files are not read and C++ names are not demangled.
+.SH CALL STACKS
+.B T
+lists the call stack of every thread, innermost frame first.
+.B Enter
+on a frame selects its thread and shows the code there.
+.BR T ", " b " or " Esc
+return.
+Stacks are unwound using
+.BR .eh_frame .
+A frame marked
+.B ?
+was guessed by following
+.BR rbp .
+Inlined functions are not listed.
 .SH FLOATING-POINT VIEW
 The selected thread's x87/MMX registers and control words,
 .BR mxcsr ,
@@ -314,6 +360,11 @@ or the file name of a mapped file such as
 A hexadecimal number, with or without a leading
 .BR 0x .
 There is no decimal notation.
+.TP
+.I symbol
+A symbol from a mapped ELF file, such as
+.BR main .
+A name that is also a valid hexadecimal number is read as a number.
 .PP
 Examples:
 .PP
