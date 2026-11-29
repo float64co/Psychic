@@ -305,6 +305,15 @@ Return to the main view.
 .PP
 .BR t ", " r ", " c ", " p ", " s ", " ? " and " q
 work as in the main view.
+.SH MOUSE
+The wheel scrolls the view or pane under the pointer, and a click selects the
+item there.
+Clicking never attaches or follows; press
+.B Enter
+for that.
+While the mouse is in use, most terminals need
+.B Shift
+held to select text for copying.
 .SH STRINGS VIEW
 A full-screen list of the strings in the target's readable memory, with the
 address, region and encoding of each.
@@ -326,6 +335,7 @@ Scroll long strings sideways.
 .TP
 .B /
 Search, ignoring case.
+Matches are highlighted, and long lines scroll to show them.
 .B Enter
 keeps the search and
 .B Esc
@@ -334,7 +344,19 @@ Clearing a search puts the selected string in the middle of the screen, among
 its neighbors.
 .TP
 .B m
-Cycle the region filter: all, heap, stack, anonymous, file data, code.
+Cycle the region filter: live (heap, stack and anonymous memory, the default),
+all, heap, stack, anonymous, file data, code.
+.TP
+.B w
+Show only readable text (the default), or all text.
+Readability is a guess: it keeps words, sentences, paths, URLs and settings,
+and can hide things such as keys and hashes.
+.TP
+.B n
+Show only strings whose text was not present in the previous scan.
+Use
+.B r
+to refresh first.
 .TP
 .B u
 List each distinct string once, with its number of copies.

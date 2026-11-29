@@ -118,6 +118,13 @@ the loaded bytes, or at different dynamic tables, a warning lists the file and
 `.symtab` is never loaded, so it cannot be checked and its names can be forged
 without any warning.
 
+## Mouse
+
+The wheel scrolls whatever is under the pointer, and a click selects: a string,
+byte, instruction, register, mapping, stack frame or process. Clicking never
+attaches or follows anything; that still takes Enter. To select text for copying,
+hold Shift while dragging (in most terminals).
+
 ## Strings view
 
 psychic starts in this view; `v` or `V` switches between it and the registers
@@ -129,7 +136,9 @@ all extracted strings, as text bytes in SI units (1 kB = 1000 bytes). The select
 |---|---|
 | arrows, PgUp, PgDn, Home, End | move; left/right scrolls long strings |
 | / | search (case-insensitive); Esc clears it and centers the selected string |
-| m | region: all, heap, stack, anonymous, file data, code |
+| m | region: live (default), all, heap, stack, anonymous, file data, code |
+| w | readable text only (default) or all text |
+| n | only strings that appeared since the last refresh |
 | u | list each distinct string once, with a copy count |
 | + / - | change the minimum length (default 4, lowest 3) |
 | Enter | show the string in the memory view |
@@ -142,6 +151,16 @@ UCS-4, are not detected. Expect some noise from binary data. The list is a
 list covers the current snapshot, and `r` takes a new one. With `-s` it is
 marked STALE once the target has run. Memory is bulk-read through
 `/proc/PID/mem`, which ptrace attachment permits.
+
+By default the list shows readable text in live memory: the heap, stack and
+anonymous mappings. "Readable" is a guess that keeps words, sentences, paths,
+URLs and settings and drops binary fragments, so it can hide things such as keys
+and hashes. Press `w` to see everything, and `m` for strings in binaries.
+
+`n` compares with the previous scan: `r` first, then `n`. It compares text, not
+addresses, so another copy of a string that already existed is not new.
+
+Search matches are highlighted, and long lines scroll to show them.
 
 ## Behaviour worth knowing
 

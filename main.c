@@ -78,6 +78,8 @@ static struct {
     size_t view_len, old_len;
 
     int mem_rows, bpr, map_rows;    /* geometry from the last draw */
+    int reg_rows, maps_y;
+    uint64_t code_addr[512];        /* instruction on each code row */
     int help;
     char tamper[2048];              /* one line per module that lies */
     int ntampered;
@@ -347,6 +349,7 @@ static void draw_regs(int y, int h)
 {
     frame(y, 0, h, REGW, "Registers", ui.focus == P_REGS);
     int rows = h - 3; /* last inner row shows the decoded flags */
+    ui.reg_rows = rows;
 
     if (!ui.have_regs) {
         put(y + 1, 2, REGW - 4, A_DIM,
@@ -507,6 +510,8 @@ static void draw_code(int y, int x, int w, int rows)
     for (int r = 0; r < rows; r++) {
         struct insn in;
         dis_one(&tg, a, &in, 1);
+        if (r < (int)(sizeof ui.code_addr / sizeof ui.code_addr[0]))
+            ui.code_addr[r] = a;
         int at_rip = ui.have_regs && a == ui.regs.rip;
         int attr = at_rip ? (int)(COLOR_PAIR(C_CODE) | A_BOLD) : (int)A_NORMAL;
         if (a == ui.cursor)
@@ -680,6 +685,8 @@ static const char *help_lines[] = {
     "d                 disassemble at rip",
     "T                 call stacks of all threads",
     "v, V              strings view (/ search, m region, u unique, +/-)",
+    "w / n             in strings: readable text only / only new strings",
+    "mouse             wheel scrolls, click selects (Shift-drag: copy)",
     "f                 floating-point and SIMD registers (w: format)",
     "[ / ]             previous / next mapping",
     "r                 take a new snapshot (-s: reload)",
@@ -741,6 +748,7 @@ static void draw_panes(const char *msg)
     int body = LINES - 3;
     int maps_h = body / 4 < 5 ? 5 : body / 4;
     int top_h = body - maps_h;
+    ui.maps_y = 2 + top_h;
     draw_regs(2, top_h);
     draw_mem(2, REGW, top_h, COLS - REGW);
     draw_maps(2 + top_h, maps_h, COLS);
@@ -901,6 +909,106 @@ static void move_by(long delta) /* delta in rows */
     *sel = (int)v;
 }
 
+int mouse_read(struct mouse *m)
+{
+    MEVENT e;
+    if (getmouse(&e) != OK)
+        return -1;
+    *m = (struct mouse){ e.y, e.x, 0, 0 };
+    if (e.bstate & BUTTON4_PRESSED)
+        m->wheel = -1;
+    else if (e.bstate & BUTTON5_PRESSED)
+        m->wheel = 1;
+    else if (e.bstate & BUTTON1_PRESSED)
+        m->click = 1;
+    else
+        return -1;
+    return 0;
+}
+
+/* Moves the memory pane's contents and cursor together. */
+static void scroll_memory(int delta)
+{
+    if (ui.mode != M_CODE) {
+        uint64_t bytes = (uint64_t)((long)delta * ui.bpr);
+        ui.top += bytes;
+        ui.cursor += bytes;
+        return;
+    }
+    if (delta < 0) {
+        ui.code_top = dis_back(&tg, ui.code_top, -delta);
+        ui.cursor = dis_back(&tg, ui.cursor, -delta);
+        return;
+    }
+    while (delta--) {
+        struct insn in;
+        dis_one(&tg, ui.code_top, &in, 0);
+        ui.code_top += in.len;
+        dis_one(&tg, ui.cursor, &in, 0);
+        ui.cursor += in.len;
+    }
+}
+
+static void click_memory(int row, int x)
+{
+    if (row >= ui.mem_rows)
+        return;
+    if (ui.mode == M_CODE) {
+        if (row < (int)(sizeof ui.code_addr / sizeof ui.code_addr[0]))
+            ui.cursor = ui.code_addr[row];
+        return;
+    }
+    uint64_t start = ui.top + (uint64_t)row * ui.bpr;
+    int byte = 0;
+    if (ui.mode == M_HEX) { /* the layout of draw_hex_row */
+        int hex = REGW + 2 + 14;
+        int ascii = hex + ui.bpr * 3 + ui.bpr / 8;
+        if (x >= ascii && x < ascii + ui.bpr)
+            byte = x - ascii;
+        else
+            for (int i = 0; i < ui.bpr; i++)
+                if (x >= hex + i * 3 + i / 8)
+                    byte = i;
+    }
+    ui.cursor = start + byte;
+}
+
+/* The wheel and clicks act on whichever pane is under the pointer. */
+static void mouse_panes(void)
+{
+    struct mouse m;
+    if (mouse_read(&m) != 0 || m.y < 2 || m.y >= LINES - 1)
+        return;
+    enum pane pane = m.y >= ui.maps_y ? P_MAPS : m.x < REGW ? P_REGS : P_MEM;
+    /* rows inside the box, counting from zero */
+    int row = m.y - (pane == P_MAPS ? ui.maps_y : 2) - 1;
+    ui.focus = pane;
+
+    if (pane == P_MEM) {
+        if (m.wheel)
+            scroll_memory(m.wheel * WHEEL_STEP);
+        else if (row >= 0)
+            click_memory(row, m.x);
+        return;
+    }
+    int regs = pane == P_REGS;
+    long count = regs ? NREGS : (long)tg.nmaps;
+    long rows = regs ? ui.reg_rows : ui.map_rows;
+    long top = regs ? ui.reg_top : ui.map_top;
+    long sel = regs ? ui.reg_sel : ui.map_sel;
+    if (m.wheel)
+        wheel_scroll(m.wheel * WHEEL_STEP, count, rows, &top, &sel);
+    else if (row >= 0 && row < rows && top + row < count)
+        sel = top + row;
+    if (regs) {
+        ui.reg_top = (int)top;
+        ui.reg_sel = (int)sel;
+    } else {
+        ui.map_top = (int)top;
+        ui.map_sel = (int)sel;
+    }
+}
+
 static void activate(void)
 {
     if (ui.focus == P_REGS) {
@@ -1055,13 +1163,15 @@ static void choose_process(void)
 static void handle_key(int c)
 {
     ui.msg[0] = '\0';
-    if (ui.alert) {
-        if (c != KEY_RESIZE)
+    if (ui.alert || ui.help) { /* any key or click closes; the wheel not */
+        struct mouse m;
+        if (c == KEY_RESIZE ||
+            (c == KEY_MOUSE && (mouse_read(&m) != 0 || !m.click)))
+            return;
+        if (ui.alert)
             ui.alert = 0;
-        return;
-    }
-    if (ui.help) {
-        ui.help = 0;
+        else
+            ui.help = 0;
         return;
     }
     if (ui.strings) {
@@ -1113,6 +1223,7 @@ static void handle_key(int c)
         return;
     }
     switch (c) {
+    case KEY_MOUSE: mouse_panes(); break;
     case 'f':
         ui.stacks = 0;
         ui.floats = 1;
@@ -1214,6 +1325,9 @@ static int start_screen(void)
     set_escdelay(50);
     curs_set(0);
     timeout(100);
+    /* presses only, so that a click acts at once */
+    mousemask(BUTTON1_PRESSED | BUTTON4_PRESSED | BUTTON5_PRESSED, NULL);
+    mouseinterval(0);
     if (has_colors()) {
         start_color();
         use_default_colors();
@@ -1226,6 +1340,7 @@ static int start_screen(void)
         init_pair(C_DIM, COLOR_BLUE, -1);
         init_pair(C_BRAND, COLOR_WHITE, COLOR_BLACK);
         init_pair(C_BANNER, COLOR_BLUE, COLOR_WHITE);
+        init_pair(C_MATCH, COLOR_GREEN, -1); /* search matches */
     }
     return 0;
 }

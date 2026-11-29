@@ -9,8 +9,39 @@
 
 enum {
     C_TITLE = 1, C_CHANGED, C_CODE, C_HEAP, C_STACK, C_DATA, C_DIM,
-    C_BRAND, C_BANNER
+    C_BRAND, C_BANNER, C_MATCH
 };
+
+#define WHEEL_STEP 3
+
+struct mouse {
+    int y, x;
+    int wheel; /* -1 up, 1 down, 0 neither */
+    int click; /* left button pressed */
+};
+
+/* Call once after getch() returns KEY_MOUSE. Returns 0 for a wheel step or a
+ * left click. */
+int  mouse_read(struct mouse *m);
+
+/* Scrolls a list of count items showing rows at a time, keeping the selection
+ * on screen. */
+static inline void wheel_scroll(long delta, long count, long rows, long *top,
+                                long *sel)
+{
+    long max = count > rows ? count - rows : 0;
+    long to = *top + delta;
+    to = to < 0 ? 0 : to > max ? max : to;
+    if (to == *top) /* at an end: let the selection finish the journey */
+        *sel += delta;
+    *top = to;
+    if (*sel >= to + rows)
+        *sel = to + rows - 1;
+    if (*sel < to)
+        *sel = to;
+    if (*sel >= count)
+        *sel = count ? count - 1 : 0;
+}
 
 void draw_title(void); /* the top row */
 int  map_color(const struct mapping *m);

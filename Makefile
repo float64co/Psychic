@@ -6,7 +6,7 @@ BINDIR  ?= $(PREFIX)/bin
 MANDIR  ?= $(PREFIX)/share/man
 
 psychic: main.o target.o picker.o scan.o strview.o snapshot.o fpregs.o fpview.o \
-         symbols.o disasm.o unwind.o stackview.o
+         symbols.o disasm.o unwind.o stackview.o readable.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 main.o target.o picker.o scan.o strview.o snapshot.o: target.h
@@ -22,6 +22,7 @@ unwind.o stackview.o: unwind.h
 main.o stackview.o: stackview.h
 stackview.o: ui.h
 scan.o strview.o: scan.h
+readable.o strview.o: readable.h
 main.o strview.o: strview.h
 
 install: psychic psychic.1
@@ -32,7 +33,8 @@ install: psychic psychic.1
 # (make test SANITIZE= turns those off).
 SANITIZE   ?= -fsanitize=address,undefined
 TEST_FLAGS  = -O1 -g -Wall -Wextra -I.
-CORE        = target.c snapshot.c symbols.c disasm.c unwind.c scan.c fpregs.c
+CORE        = target.c snapshot.c symbols.c disasm.c unwind.c scan.c fpregs.c \
+              readable.c
 T           = tests/build
 TARGETS     = $T/t_state $T/t_spin $T/t_elf $T/t_elf.text $T/t_elf.dynsym \
               $T/t_elf.moved

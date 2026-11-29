@@ -37,5 +37,9 @@ typedef int (*scan_progress)(uint64_t done, uint64_t total, void *arg);
 int  strings_scan(struct strings *s, struct target *t, scan_progress progress,
                   void *arg);
 void strings_free(struct strings *s);
+/* flags[i] is set if the text of now->v[i] is nowhere in before. Returns 0, or
+ * -1 if out of memory. */
+int  strings_mark_new(const struct strings *now, const struct strings *before,
+                      unsigned char *flags);
 
 #endif

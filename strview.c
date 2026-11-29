@@ -1,6 +1,7 @@
 /* strview.c - the full-screen strings view. */
 #define _GNU_SOURCE
 #include "strview.h"
+#include "readable.h"
 #include "scan.h"
 #include "ui.h"
 
@@ -16,9 +17,12 @@
 #define REGION_W 16
 #define DETAIL_H 6 /* rule, location line, four lines of text */
 
-enum region_filter { R_ALL, R_HEAP, R_STACK, R_ANON, R_FILE, R_CODE, R_COUNT };
+/* "live" is heap, stack and anonymous: what the program built as it ran */
+enum region_filter {
+    R_LIVE, R_ALL, R_HEAP, R_STACK, R_ANON, R_FILE, R_CODE, R_COUNT
+};
 static const char *region_names[] = {
-    "all", "heap", "stack", "anonymous", "file data", "code"
+    "live", "all", "heap", "stack", "anonymous", "file data", "code"
 };
 
 static struct {
@@ -31,10 +35,13 @@ static struct {
     int rows;
     int hscroll;
     int min_chars, unique, editing;
+    int readable_only, new_only;
+    unsigned char *readable; /* per entry */
+    unsigned char *fresh;    /* per entry: not in the previous scan, or NULL */
     enum region_filter region;
     char filter[128];
     char note[160];
-} sv = { .min_chars = DEFAULT_MIN };
+} sv = { .min_chars = DEFAULT_MIN, .readable_only = 1 };
 
 static const char *text_of(const struct found *f)
 {
@@ -50,6 +57,16 @@ static enum region_filter category(const struct mapping *m)
     if (!strncmp(m->name, "[stack", 6))
         return R_STACK;
     return m->name[0] == '/' ? R_FILE : R_ANON;
+}
+
+static int in_region(const struct mapping *m)
+{
+    if (sv.region == R_ALL)
+        return 1;
+    enum region_filter c = category(m);
+    if (sv.region == R_LIVE)
+        return c == R_HEAP || c == R_STACK || c == R_ANON;
+    return c == sv.region;
 }
 
 static const char *region_label(const struct mapping *m)
@@ -79,8 +96,11 @@ static void apply_filters(void)
         const struct found *f = &sv.s.v[i];
         if ((int)f->chars < sv.min_chars)
             continue;
-        if (sv.region != R_ALL &&
-            category(&sv.s.regions[f->region]) != sv.region)
+        if (!in_region(&sv.s.regions[f->region]))
+            continue;
+        if (sv.readable_only && sv.readable && !sv.readable[i])
+            continue;
+        if (sv.new_only && !(sv.fresh && sv.fresh[i]))
             continue;
         if (sv.filter[0] && !strcasestr(text_of(f), sv.filter))
             continue;
@@ -119,6 +139,25 @@ static int show_progress(uint64_t done, uint64_t total, void *p)
     return *arg->quit || getch() == 27;
 }
 
+/* Per-entry facts, worked out once so that filtering stays quick. */
+static void annotate(const struct strings *before)
+{
+    size_t n = sv.s.n ? sv.s.n : 1;
+    free(sv.readable);
+    free(sv.fresh);
+    sv.fresh = NULL;
+    sv.readable = malloc(n);
+    for (size_t i = 0; sv.readable && i < sv.s.n; i++)
+        sv.readable[i] = (unsigned char)readable_text(text_of(&sv.s.v[i]));
+
+    /* a cancelled scan would make nearly everything look new */
+    if (before && !before->truncated && (sv.fresh = malloc(n)) &&
+        strings_mark_new(&sv.s, before, sv.fresh) != 0) {
+        free(sv.fresh);
+        sv.fresh = NULL;
+    }
+}
+
 static void rescan(struct target *t, const volatile sig_atomic_t *quit)
 {
     if (t->want_run) {
@@ -133,6 +172,9 @@ static void rescan(struct target *t, const volatile sig_atomic_t *quit)
     erase();
     draw_title();
     timeout(0);
+    struct strings before = sv.s;
+    int had = sv.have;
+    memset(&sv.s, 0, sizeof sv.s);
     int rc = strings_scan(&sv.s, t, show_progress, &arg);
     int error = errno;
     timeout(100);
@@ -144,6 +186,8 @@ static void rescan(struct target *t, const volatile sig_atomic_t *quit)
     else if (sv.s.truncated)
         snprintf(sv.note, sizeof sv.note,
                  "scan incomplete (cancelled or too large); r rescans");
+    annotate(had && rc == 0 ? &before : NULL);
+    strings_free(&before);
     apply_filters();
 }
 
@@ -164,19 +208,28 @@ void strview_free(void)
 {
     strings_free(&sv.s);
     free(sv.shown);
+    free(sv.readable);
+    free(sv.fresh);
     sv.shown = NULL;
+    sv.readable = sv.fresh = NULL;
     sv.nshown = 0;
     sv.have = 0;
+    sv.new_only = 0;
+    sv.hscroll = 0;
 }
 
 /* Draws text from byte offset *pos, using at most width columns, after
- * skipping the first skip columns. Advances *pos past what was consumed. */
+ * skipping the first skip columns. Advances *pos past what was consumed.
+ * Occurrences of the search are highlighted over base. */
 static void put_text(int y, int x, int width, int skip, const char *text,
-                     size_t *pos)
+                     size_t *pos, int base)
 {
-    size_t len = strlen(text);
+    size_t len = strlen(text), flen = strlen(sv.filter);
     int col = 0;
     mbstate_t mb = { 0 };
+
+    /* the match that ends after *pos, which may have started before it */
+    const char *match = flen ? strcasestr(text, sv.filter) : NULL;
 
     while (*pos < len) {
         wchar_t wc;
@@ -200,11 +253,57 @@ static void put_text(int y, int x, int width, int skip, const char *text,
         } else {
             if (col + w > width)
                 break;
+            while (match && (size_t)(match - text) + flen <= *pos)
+                match = strcasestr(match + flen, sv.filter);
+            int hit = match && (size_t)(match - text) <= *pos;
+            /* the selected line stays plain: its bar already marks it */
+            attrset(hit && !(base & A_REVERSE)
+                        ? (int)(COLOR_PAIR(C_MATCH) | A_BOLD)
+                        : base);
             mvaddnstr(y, x + col, glyph, bytes);
             col += w;
         }
         *pos += n;
     }
+    attrset(base);
+}
+
+/* columns taken by the first bytes of text */
+static int columns(const char *text, size_t bytes)
+{
+    mbstate_t mb = { 0 };
+    int col = 0;
+    for (size_t i = 0, n; i < bytes && text[i]; i += n) {
+        wchar_t wc;
+        int w = 1;
+        n = mbrtowc(&wc, text + i, bytes - i, &mb);
+        if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
+            memset(&mb, 0, sizeof mb);
+            n = 1;
+            while ((text[i + n] & 0xc0) == 0x80)
+                n++;
+        } else if (wcwidth(wc) > 0) {
+            w = wcwidth(wc);
+        }
+        col += w;
+    }
+    return col;
+}
+
+/* How far to scroll a row so that its first match is on screen, a third of
+ * the way along; the arrow keys then move relative to that. */
+static int row_skip(const char *text, int width)
+{
+    const char *match = sv.filter[0] ? strcasestr(text, sv.filter) : NULL;
+    int skip = 0;
+    if (match) {
+        int at = columns(text, (size_t)(match - text));
+        int end = at + columns(match, strlen(sv.filter));
+        if (end > width)
+            skip = at - width / 3;
+    }
+    skip += sv.hscroll;
+    return skip > 0 ? skip : 0;
 }
 
 static void line_at(int y, int attr, const char *s)
@@ -242,12 +341,17 @@ static void draw_row(int y, size_t i, int show_region)
     attroff(base | A_DIM);
     x += sv.unique ? 11 : 4;
 
+    int width = COLS - x - 1;
+    int skip = row_skip(text_of(f), width);
     size_t pos = 0;
     attron(base);
-    put_text(y, x, COLS - x - 1, sv.hscroll, text_of(f), &pos);
+    if (skip) { /* say that text is hidden on the left */
+        mvaddch(y, x - 1, '<');
+    }
+    put_text(y, x, width, skip, text_of(f), &pos, base);
     if (text_of(f)[pos])
         mvaddch(y, COLS - 1, '>');
-    attroff(base);
+    attrset(A_NORMAL);
 }
 
 static void draw_detail(int y)
@@ -273,8 +377,17 @@ static void draw_detail(int y)
 
     size_t pos = 0;
     const char *text = text_of(f);
+    /* if the match is beyond what fits, start a little before it */
+    const char *match = sv.filter[0] ? strcasestr(text, sv.filter) : NULL;
+    if (match && columns(text, (size_t)(match - text)) >=
+                     (DETAIL_H - 3) * (COLS - 4)) {
+        pos = (size_t)(match - text);
+        for (int back = 0; pos && back < COLS; back++)
+            while (--pos && (text[pos] & 0xc0) == 0x80)
+                ;
+    }
     for (int r = 2; r < DETAIL_H && text[pos]; r++) {
-        put_text(y + r, 0, COLS - 4, 0, text, &pos);
+        put_text(y + r, 0, COLS - 4, 0, text, &pos, A_NORMAL);
         if (r == DETAIL_H - 1 && text[pos])
             mvaddstr(y + r, COLS - 3, "...");
     }
@@ -305,15 +418,18 @@ void strview_draw(const char *message)
 
     char head[800], counts[256], extra[256];
     snprintf(counts, sizeof counts,
-             " Strings %zu of %zu | min %d | region: %s | unique: %s",
+             " Strings %zu of %zu | min %d | region: %s | unique: %s%s%s",
              sv.nshown, sv.s.n, sv.min_chars, region_names[sv.region],
-             sv.unique ? "on" : "off");
+             sv.unique ? "on" : "off",
+             sv.readable_only ? " | readable" : " | all text",
+             sv.new_only ? " | NEW only" : "");
     /* narrow screen: shorter labels, so the size is not cut short */
     if (strlen(counts) + strlen(size) > (size_t)COLS)
-        snprintf(counts, sizeof counts,
-                 " Strings %zu of %zu | min %d | %s | uniq: %s", sv.nshown,
-                 sv.s.n, sv.min_chars, region_names[sv.region],
-                 sv.unique ? "on" : "off");
+        snprintf(counts, sizeof counts, " Strings %zu of %zu | min %d | %s%s%s%s",
+                 sv.nshown, sv.s.n, sv.min_chars, region_names[sv.region],
+                 sv.unique ? " | uniq" : "",
+                 sv.readable_only ? " | readable" : " | all text",
+                 sv.new_only ? " | NEW" : "");
     snprintf(extra, sizeof extra, "%s%s%s%s",
              sv.filter[0] || sv.editing ? " | search: " : "", sv.filter,
              sv.editing ? "_" : "", sv.stale ? " | STALE (r rescans)" : "");
@@ -340,9 +456,16 @@ void strview_draw(const char *message)
                                   sv.s.v[sv.shown[i - 1]].region;
         draw_row(4 + r, i, first);
     }
-    if (!sv.nshown)
-        line_at(5, A_DIM,
-                sv.have ? "  (nothing matches)" : "  (no snapshot: r scans)");
+    if (!sv.nshown) {
+        const char *why =
+            !sv.have ? "  (no snapshot: r scans)"
+            : sv.new_only && !sv.fresh
+                ? "  (nothing to compare with yet: r refreshes, n shows all)"
+            : sv.new_only
+                ? "  (nothing new since the last refresh: n shows all)"
+                : "  (nothing matches: m changes region, w shows all text)";
+        line_at(5, A_DIM, why);
+    }
 
     draw_detail(LINES - 1 - DETAIL_H);
 
@@ -353,12 +476,12 @@ void strview_draw(const char *message)
         line_at(LINES - 1, A_BOLD, msg);
     else if (sv.filter[0])
         line_at(LINES - 1, A_DIM,
-                "Esc reset search  / edit search  m region  u unique  Enter go"
+                "Esc reset search  / edit  m region  w text  n new  Enter go"
                 "  q quit");
     else
         line_at(LINES - 1, A_DIM,
-                "/ search  m region  u unique  +/- len  Enter go  r rescan"
-                "  v mem  P list  q");
+                "/ find  m region  w text  n new  u uniq  r refresh  v mem"
+                "  P list  ? q");
 }
 
 static void move_sel(long delta)
@@ -381,7 +504,12 @@ static int movement(int c)
     case KEY_NPAGE: move_sel(sv.rows); break;
     case KEY_HOME: sv.sel = 0; break;
     case KEY_END: sv.sel = sv.nshown ? sv.nshown - 1 : 0; break;
-    case KEY_LEFT: sv.hscroll = sv.hscroll > 8 ? sv.hscroll - 8 : 0; break;
+    case KEY_LEFT:
+        if (sv.filter[0] ? sv.hscroll > -SCAN_MAX_BYTES : sv.hscroll >= 8)
+            sv.hscroll -= 8;
+        else
+            sv.hscroll = 0;
+        break;
     case KEY_RIGHT:
         if (sv.hscroll < SCAN_MAX_BYTES)
             sv.hscroll += 8;
@@ -396,6 +524,7 @@ static int movement(int c)
 static void clear_search(void)
 {
     sv.filter[0] = '\0';
+    sv.hscroll = 0;
     apply_filters();
 
     size_t half = (size_t)sv.rows / 2;
@@ -403,6 +532,24 @@ static void clear_search(void)
     /* but do not leave blank rows at the end of the list */
     if (sv.nshown > (size_t)sv.rows && sv.top > sv.nshown - sv.rows)
         sv.top = sv.nshown - sv.rows;
+}
+
+static void mouse_list(void)
+{
+    struct mouse m;
+    if (mouse_read(&m) != 0)
+        return;
+    if (m.wheel) {
+        long top = (long)sv.top, sel = (long)sv.sel;
+        wheel_scroll(m.wheel * WHEEL_STEP, (long)sv.nshown, sv.rows, &top,
+                     &sel);
+        sv.top = (size_t)top;
+        sv.sel = (size_t)sel;
+    } else if (m.y >= 4 && m.y < 4 + sv.rows) { /* the rows of strview_draw */
+        size_t i = sv.top + (size_t)(m.y - 4);
+        if (i < sv.nshown)
+            sv.sel = i;
+    }
 }
 
 static void edit_search(int c)
@@ -435,6 +582,10 @@ enum strview_result strview_key(int c, uint64_t *addr)
     sv.note[0] = '\0';
     if (c == KEY_RESIZE || movement(c))
         return SV_HANDLED;
+    if (c == KEY_MOUSE) {
+        mouse_list();
+        return SV_HANDLED;
+    }
     if (sv.editing) {
         edit_search(c);
         return SV_HANDLED;
@@ -445,7 +596,18 @@ enum strview_result strview_key(int c, uint64_t *addr)
     case 'j': move_sel(1); break;
     case 'h': movement(KEY_LEFT); break;
     case 'l': movement(KEY_RIGHT); break;
-    case '/': sv.editing = 1; break;
+    case '/':
+        sv.editing = 1;
+        sv.hscroll = 0;
+        break;
+    case 'w':
+        sv.readable_only = !sv.readable_only;
+        apply_filters();
+        break;
+    case 'n':
+        sv.new_only = !sv.new_only;
+        apply_filters();
+        break;
     case 'm':
         sv.region = (sv.region + 1) % R_COUNT;
         apply_filters();

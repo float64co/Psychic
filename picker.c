@@ -224,7 +224,19 @@ pid_t pick_process(int confirm_hosts, int can_cancel, const char *error,
         if (c != '\n' && c != '\r' && c != KEY_ENTER)
             confirm = 0;
 
-        if (c == 'q') {
+        if (c == KEY_MOUSE) {
+            struct mouse m;
+            if (mouse_read(&m) != 0)
+                continue;
+            if (m.wheel) {
+                long t = top, s = sel;
+                wheel_scroll(m.wheel * WHEEL_STEP, (long)l.n, rows, &t, &s);
+                top = (int)t;
+                sel = (int)s;
+            } else if (m.y >= 3 && m.y < 3 + rows && top + m.y - 3 < (int)l.n) {
+                sel = top + m.y - 3; /* attaching still takes Enter */
+            }
+        } else if (c == 'q') {
             break;
         } else if (c == 27 && can_cancel) {
             result = -1;

@@ -143,7 +143,20 @@ void stackview_draw(const char *message)
 
 int stackview_key(int c, pid_t *tid, uint64_t *pc)
 {
+    struct mouse m;
     switch (c) {
+    case KEY_MOUSE:
+        if (mouse_read(&m) != 0)
+            break;
+        if (m.wheel) {
+            long top = sv.top, sel = sv.sel;
+            wheel_scroll(m.wheel * WHEEL_STEP, sv.n, sv.page, &top, &sel);
+            sv.top = (int)top;
+            sv.sel = (int)sel;
+        } else if (m.y >= 3 && m.y < 3 + sv.page && sv.top + m.y - 3 < sv.n) {
+            sv.sel = sv.top + m.y - 3;
+        }
+        break;
     case KEY_UP: case 'k': sv.sel--; break;
     case KEY_DOWN: case 'j': sv.sel++; break;
     case KEY_PPAGE: sv.sel -= sv.page; break;

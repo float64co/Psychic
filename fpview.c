@@ -189,7 +189,12 @@ void fpview_draw(const struct fpregs *regs, const struct fpregs *old,
 
 int fpview_key(int c)
 {
+    struct mouse m;
     switch (c) {
+    case KEY_MOUSE:
+        if (mouse_read(&m) == 0)
+            fv.top += m.wheel * WHEEL_STEP;
+        break;
     case KEY_UP: case 'k': fv.top--; break;
     case KEY_DOWN: case 'j': fv.top++; break;
     case KEY_PPAGE: fv.top -= fv.page; break;

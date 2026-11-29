@@ -221,6 +221,30 @@ static void group_duplicates(struct strings *s)
     free(order);
 }
 
+static int by_string(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+int strings_mark_new(const struct strings *now, const struct strings *before,
+                     unsigned char *flags)
+{
+    const char **old = malloc((before->n ? before->n : 1) * sizeof *old);
+    if (!old)
+        return -1;
+    for (size_t i = 0; i < before->n; i++)
+        old[i] = before->arena + before->v[i].text;
+    if (before->n)
+        qsort(old, before->n, sizeof *old, by_string);
+    for (size_t i = 0; i < now->n; i++) {
+        const char *text = now->arena + now->v[i].text;
+        flags[i] = !before->n || !bsearch(&text, old, before->n, sizeof *old,
+                                          by_string);
+    }
+    free(old);
+    return 0;
+}
+
 void strings_free(struct strings *s)
 {
     free(s->v);
