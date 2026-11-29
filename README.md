@@ -17,6 +17,12 @@ In the list, arrows (or j/k), PgUp, PgDn, Home and End move, Enter attaches,
 `a` toggles other users' processes, `r` refreshes and `q` quits. A `!` marks a
 process that runs your terminal; attaching to it needs a second Enter.
 
+To install the program to `/usr/bin` and the man page to `/usr/share/man`:
+
+    sudo make install
+
+Use `PREFIX=/usr/local` to install under `/usr/local` instead.
+
 You need to be the same user as the target, or root. On distributions with
 Yama (`/proc/sys/kernel/yama/ptrace_scope` = 1) attaching to a process that is
 not your child needs `sudo`.

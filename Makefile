@@ -1,6 +1,9 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -g -Wall -Wextra
 LDLIBS  ?= -lncursesw -ltinfo
+PREFIX  ?= /usr
+BINDIR  ?= $(PREFIX)/bin
+MANDIR  ?= $(PREFIX)/share/man
 
 psychic: main.o target.o picker.o scan.o strview.o snapshot.o fpregs.o fpview.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -14,7 +17,11 @@ fpview.o: target.h
 scan.o strview.o: scan.h
 main.o strview.o: strview.h
 
+install: psychic psychic.1
+	install -Dm755 psychic $(DESTDIR)$(BINDIR)/psychic
+	install -Dm644 psychic.1 $(DESTDIR)$(MANDIR)/man1/psychic.1
+
 clean:
 	rm -f psychic *.o
 
-.PHONY: clean
+.PHONY: install clean
