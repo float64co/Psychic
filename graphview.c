@@ -25,6 +25,7 @@ static struct {
     int ox, oy;         /* top left of what is shown */
     int selected;       /* block, from the cursor */
     int followed;       /* the block the view last scrolled to */
+    uint64_t seen;      /* the cursor it last kept in sight */
     int rows, cols;     /* size of the inside of the frame */
     int fresh;          /* a new drawing: centre it */
     int dragging, grab_row, grab_col, grab_ox, grab_oy;
@@ -102,6 +103,7 @@ static void ensure_flow(struct target *t, uint64_t cursor)
     }
     flow.failed_at = flow.ok ? 0 : cursor;
     flow.followed = -1;
+    flow.seen = 0;
     flow.fresh = 1;
     flow.dragging = 0;
 }
@@ -208,9 +210,18 @@ void flow_draw(struct target *t, int y, int x, int h, int w, uint64_t cursor,
     }
 
     flow.selected = cfg_block_at(&flow.g, cursor);
-    if (flow.selected >= 0 && flow.selected != flow.followed) {
-        follow(&flow.g.b[flow.selected]);
+    if (flow.selected >= 0 &&
+        (flow.selected != flow.followed || cursor != flow.seen)) {
+        const struct block *b = &flow.g.b[flow.selected];
+        if (flow.selected != flow.followed)
+            follow(b);
+        /* a box can be taller than the pane: keep the cursor's line in it */
+        int line = cfg_line_of(b, cursor);
+        int row = b->y + 1 + line;
+        if (line > 0 && (row < flow.oy || row >= flow.oy + flow.rows))
+            flow.oy = row - flow.rows / 2;
         flow.followed = flow.selected;
+        flow.seen = cursor;
     }
     clamp_view();
 
@@ -366,6 +377,7 @@ int flow_mouse(int row, int col, int wheel, uint64_t *cursor)
             else
                 *cursor = b->line_addr[line] < b->end ? b->line_addr[line]
                                                       : b->last;
+            flow.seen = *cursor;
             return 1;
         }
     }

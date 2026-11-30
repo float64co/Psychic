@@ -514,6 +514,14 @@ static void test_control_flow(void)
             }
             CHECK(!wrong, "%d box lines map wrongly", wrong);
         }
+        CHECK(!sym_find(&t, "zzq_long", &a), "zzq_long");
+        CHECK(!cfg_build(&t, a, &g, err, sizeof err) && !cfg_layout(&t, &g),
+              "long block");
+        CHECK(g.n == 1 && g.b[0].nlines == 201 && g.b[0].h == 203 &&
+                  g.b[0].line_addr[150] == a + 450 &&
+                  cfg_line_of(&g.b[0], a + 450) == 150,
+              "long block: %d lines", g.n ? g.b[0].nlines : -1);
+
         CHECK(!sym_find(&t, "zzq_indirect", &a), "zzq_indirect");
         CHECK(!cfg_build(&t, a, &g, err, sizeof err), "build: %s", err);
         CHECK(g.n == 2 && g.b[0].unknown && !g.b[0].nsucc,

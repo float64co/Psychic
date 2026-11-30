@@ -6,7 +6,6 @@
 
 #define CFG_MAX_BLOCKS 400
 #define CFG_MAX_INSNS 8000
-#define CFG_BOX_LINES 10 /* instructions shown in a box before eliding */
 
 enum edge_kind { E_FALL, E_JUMP, E_TRUE, E_FALSE };
 
@@ -22,10 +21,10 @@ struct block {
     uint64_t leaves;   /* jumps out of the function to here, or 0 */
     /* layout */
     int layer, x, y, w, h;
-    /* what each line inside the box stands for: an instruction, the first of
-     * those left out, or (end) a remark */
+    /* what each line inside the box stands for: an instruction, or (end) a
+     * remark */
     int nlines;
-    uint64_t line_addr[CFG_BOX_LINES + 2];
+    uint64_t *line_addr;
 };
 
 /* one character of the drawing: either text or a join of line directions */
@@ -47,6 +46,7 @@ struct cfg {
     int n;
     struct cell *cells; /* width * height, after cfg_layout */
     int width, height;
+    uint64_t *line_addr; /* shared by the blocks */
 };
 
 /* Builds the graph of the function containing addr. Returns 0, or -1 with the

@@ -14,15 +14,16 @@
 #include <string.h>
 
 #define MAX_FUNCTION (64 * 1024)
-#define BOX_LINES CFG_BOX_LINES
 #define BOX_WIDTH 46
 #define GAP 3
-#define MAX_CELLS (6u << 20)
+#define MAX_CELLS (16u << 20)
+#define LINE_SIZE 96
 
 void cfg_free(struct cfg *g)
 {
     free(g->b);
     free(g->cells);
+    free(g->line_addr);
     memset(g, 0, sizeof *g);
 }
 
@@ -314,29 +315,19 @@ static void box_line(struct target *t, const struct cfg *g, uint64_t a,
              note[0] ? " ; " : "", note);
 }
 
-/* Fills lines with the box contents and returns how many there are. */
+/* Fills lines and b->line_addr with the box contents: every instruction, and a
+ * remark if the destination is unknown. Returns how many lines. */
 static int box_text(struct target *t, const struct cfg *g, struct block *b,
-                    char lines[][96])
+                    char (*lines)[LINE_SIZE])
 {
-    int n = 0, i = 0, step = 1;
-    int elide = b->ninsn > BOX_LINES;
-    for (uint64_t a = b->start; a < b->end; a += step, i++) {
-        if (elide && i >= BOX_LINES - 4 && i < b->ninsn - 3) {
-            struct insn in;
-            dis_one(t, a, &in, 0);
-            step = in.len;
-            if (i == BOX_LINES - 4) {
-                b->line_addr[n] = a;
-                snprintf(lines[n++], 96, "... %d more", b->ninsn - 9);
-            }
-            continue;
-        }
+    int n = 0, step = 1;
+    for (uint64_t a = b->start; a < b->end && n < b->ninsn; a += step, n++) {
         b->line_addr[n] = a;
-        box_line(t, g, a, lines[n++], 96, &step);
+        box_line(t, g, a, lines[n], LINE_SIZE, &step);
     }
-    if (b->unknown && n <= BOX_LINES) {
+    if (b->unknown) {
         b->line_addr[n] = b->end;
-        snprintf(lines[n++], 96, "(destination unknown)");
+        snprintf(lines[n++], LINE_SIZE, "(destination unknown)");
     }
     b->nlines = n;
     return n;
@@ -436,7 +427,9 @@ static void place(struct plan *p, int layers, int margin)
 int cfg_layout(struct target *t, struct cfg *g)
 {
     free(g->cells);
+    free(g->line_addr);
     g->cells = NULL;
+    g->line_addr = NULL;
     if (!g->n)
         return -1;
     assign_layers(g);
@@ -453,7 +446,7 @@ int cfg_layout(struct target *t, struct cfg *g)
                 dummies += g->b[b->succ[e]].layer - b->layer - 1;
         }
     }
-    if (dummies > 20000)
+    if (dummies > 20000 || layers < 1 || layers > CFG_MAX_BLOCKS)
         return -1;
 
     struct plan p = { 0 };
@@ -461,24 +454,34 @@ int cfg_layout(struct target *t, struct cfg *g)
     p.caphop = 2 * g->n + (int)dummies;
     p.node = malloc((size_t)p.capnode * sizeof *p.node);
     p.hop = malloc((size_t)p.caphop * sizeof *p.hop);
-    char (*text)[BOX_LINES + 2][96] = malloc((size_t)g->n * sizeof *text);
-    int *nlines = malloc((size_t)g->n * sizeof *nlines);
+    /* at most a line for each instruction and a remark for each block */
+    size_t total = 0;
+    for (int i = 0; i < g->n; i++)
+        total += (size_t)g->b[i].ninsn + 1;
+    char (*text)[LINE_SIZE] = malloc(total * sizeof *text);
+    g->line_addr = malloc(total * sizeof *g->line_addr);
+    size_t *first = malloc((size_t)g->n * sizeof *first);
     int *gap = calloc((size_t)layers + 1, sizeof *gap);
     int *layer_y = calloc((size_t)layers + 1, sizeof *layer_y);
     int *layer_h = calloc((size_t)layers + 1, sizeof *layer_h);
     int rc = -1;
-    if (!p.node || !p.hop || !text || !nlines || !gap || !layer_y || !layer_h)
+    if (!p.node || !p.hop || !text || !g->line_addr || !first || !gap ||
+        !layer_y || !layer_h)
         goto done;
 
+    size_t used = 0;
     for (int i = 0; i < g->n; i++) {
         struct block *b = &g->b[i];
-        nlines[i] = box_text(t, g, b, text[i]);
+        first[i] = used;
+        b->line_addr = g->line_addr + used;
+        int count = box_text(t, g, b, text + used);
+        used += (size_t)count;
         int width = 10;
-        for (int k = 0; k < nlines[i]; k++)
-            if ((int)strlen(text[i][k]) + 4 > width)
-                width = (int)strlen(text[i][k]) + 4;
+        for (int k = 0; k < count; k++)
+            if ((int)strlen(text[first[i] + k]) + 4 > width)
+                width = (int)strlen(text[first[i] + k]) + 4;
         b->w = width < BOX_WIDTH ? width : BOX_WIDTH;
-        b->h = nlines[i] + 2;
+        b->h = count + 2;
         add_node(&p, i, b->layer, b->w); /* node i is block i */
         if (b->h > layer_h[b->layer])
             layer_h[b->layer] = b->h;
@@ -592,9 +595,11 @@ int cfg_layout(struct target *t, struct cfg *g)
         horizontal(g, b->y + b->h - 1, b->x, b->x + b->w - 1, S_BOX);
         vertical(g, b->x, b->y, b->y + b->h - 1, S_BOX);
         vertical(g, b->x + b->w - 1, b->y, b->y + b->h - 1, S_BOX);
-        for (int k = 0; k < nlines[i]; k++)
-            for (int c = 0; text[i][k][c] && c < b->w - 4; c++)
-                put_char(g, b->x + 2 + c, b->y + 1 + k, text[i][k][c], S_TEXT);
+        for (int k = 0; k < b->nlines; k++) {
+            const char *line = text[first[i] + k];
+            for (int c = 0; line[c] && c < b->w - 4; c++)
+                put_char(g, b->x + 2 + c, b->y + 1 + k, line[c], S_TEXT);
+        }
     }
     rc = 0;
 
@@ -602,7 +607,7 @@ done:
     free(p.node);
     free(p.hop);
     free(text);
-    free(nlines);
+    free(first);
     free(gap);
     free(layer_y);
     free(layer_h);

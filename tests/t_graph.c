@@ -29,6 +29,13 @@ FUNCTION(zzq_indirect,
          "  nop\n"
          "1: ret\n");
 
+/* one long block: every instruction of it is to be listed */
+FUNCTION(zzq_long,
+         "  .rept 200\n"
+         "  inc %rax\n"
+         "  .endr\n"
+         "  ret\n");
+
 void zzq_flow(long);
 void zzq_indirect(void);
 
