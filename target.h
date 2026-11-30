@@ -24,7 +24,7 @@ struct thread {
 struct mapping {
     uint64_t start, end, offset;
     char perms[5];
-    char name[256];
+    const char *name; /* never NULL; shared, and valid for the whole run */
 };
 
 struct target {

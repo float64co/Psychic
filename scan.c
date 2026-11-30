@@ -290,7 +290,8 @@ int strings_scan(struct strings *s, struct target *t, scan_progress progress,
         errno = ENOMEM;
         return -1;
     }
-    memcpy(s->regions, t->maps, t->nmaps * sizeof *s->regions);
+    if (t->nmaps)
+        memcpy(s->regions, t->maps, t->nmaps * sizeof *s->regions);
     s->nregions = t->nmaps;
     st->s = s;
 

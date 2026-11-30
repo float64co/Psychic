@@ -242,6 +242,12 @@ static int find_fde(struct target *t, uint64_t pc, struct fde *f)
     return 0;
 }
 
+/* a factored offset; wraps, so that no input can overflow */
+static int64_t factored(uint64_t value, int64_t factor)
+{
+    return (int64_t)(value * (uint64_t)factor);
+}
+
 /* Runs CFA instructions until the row for pc is complete. */
 static int run(struct target *t, const struct fde *f, struct cursor c,
                uint64_t loc, uint64_t pc, struct row *row,
@@ -260,7 +266,7 @@ static int run(struct target *t, const struct fde *f, struct cursor c,
         case 1: loc += reg * cie->code_align; continue;
         case 2:
             r.how = R_OFFSET;
-            r.value = (int64_t)uleb(&c) * cie->data_align;
+            r.value = factored(uleb(&c), cie->data_align);
             goto set;
         case 3:
             if (reg < NREG && initial)
@@ -277,8 +283,9 @@ static int run(struct target *t, const struct fde *f, struct cursor c,
         case 0x05: case 0x11: case 0x14: case 0x15:
             reg = uleb(&c);
             r.how = op >= 0x14 ? R_VAL_OFFSET : R_OFFSET;
-            r.value = (op == 0x05 || op == 0x14 ? (int64_t)uleb(&c)
-                                                : sleb(&c)) * cie->data_align;
+            r.value = factored(op == 0x05 || op == 0x14 ? uleb(&c)
+                                                        : (uint64_t)sleb(&c),
+                               cie->data_align);
             goto set;
         case 0x06:
             reg = uleb(&c);
@@ -304,13 +311,16 @@ static int run(struct target *t, const struct fde *f, struct cursor c,
             continue;
         case 0x0c: case 0x12:
             row->cfa_reg = (int)uleb(&c);
-            row->cfa_off = op == 0x0c ? (int64_t)uleb(&c)
-                                      : sleb(&c) * cie->data_align;
+            row->cfa_off = op == 0x0c
+                               ? (int64_t)uleb(&c)
+                               : factored((uint64_t)sleb(&c), cie->data_align);
             row->cfa_expr = NULL;
             continue;
         case 0x0d: row->cfa_reg = (int)uleb(&c); continue;
         case 0x0e: row->cfa_off = (int64_t)uleb(&c); continue;
-        case 0x13: row->cfa_off = sleb(&c) * cie->data_align; continue;
+        case 0x13:
+            row->cfa_off = factored((uint64_t)sleb(&c), cie->data_align);
+            continue;
         case 0x0f:
             n = uleb(&c);
             row->cfa_expr = c.p;

@@ -415,9 +415,44 @@ void target_read(struct target *t, uint64_t addr, uint8_t *buf, uint8_t *ok,
     }
 }
 
+/* One copy of each distinct name, kept for the life of the program, so that
+ * mappings can be copied freely. */
+static const char *intern(const char *name)
+{
+    static char **pool;
+    static size_t n, cap;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strcmp(pool[mid], name);
+        if (!c)
+            return pool[mid];
+        if (c < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (n == cap) {
+        size_t more = cap ? cap * 2 : 64;
+        char **p = realloc(pool, more * sizeof *p);
+        if (!p)
+            return "";
+        pool = p;
+        cap = more;
+    }
+    char *copy = strdup(name);
+    if (!copy)
+        return "";
+    memmove(pool + lo + 1, pool + lo, (n - lo) * sizeof *pool);
+    pool[lo] = copy;
+    n++;
+    return copy;
+}
+
 void target_load_maps(struct target *t)
 {
-    char path[64], line[4600];
+    char path[64], *line = NULL;
+    size_t size = 0;
     if (t->copy)
         return; /* the maps are part of the snapshot */
     /* use a live tid: /proc/pid/maps is empty once the main thread exits */
@@ -428,15 +463,15 @@ void target_load_maps(struct target *t)
     if (!f)
         return;
 
-    while (fgets(line, sizeof line, f)) {
-        struct mapping m = { 0 };
+    while (getline(&line, &size, f) > 0) {
+        struct mapping m = { .name = "" };
         int name_at = 0;
         if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %4s %" SCNx64 " %*s %*s %n",
                    &m.start, &m.end, m.perms, &m.offset, &name_at) < 4)
             continue;
         line[strcspn(line, "\n")] = '\0';
         if (name_at)
-            snprintf(m.name, sizeof m.name, "%.255s", line + name_at);
+            m.name = intern(line + name_at);
         if (t->nmaps == t->capmaps) {
             size_t cap = t->capmaps ? t->capmaps * 2 : 64;
             struct mapping *p = realloc(t->maps, cap * sizeof *p);
@@ -447,6 +482,7 @@ void target_load_maps(struct target *t)
         }
         t->maps[t->nmaps++] = m;
     }
+    free(line);
     fclose(f);
 }
 

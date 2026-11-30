@@ -11,6 +11,7 @@
 
 #include <elf.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,8 @@
 #include <unistd.h>
 
 #define MAX_SECTION ((uint64_t)256 << 20)
+#define MAX_RETAINED ((uint64_t)1 << 30) /* symbols and names, all modules */
+#define PATH_SIZE 4200
 
 /* from the C++ runtime */
 extern char *__cxa_demangle(const char *name, char *out, size_t *len,
@@ -40,7 +43,8 @@ struct reloc {
 };
 
 struct module {
-    char path[256];
+    const char *path;   /* the mapping's name */
+    uint64_t held;      /* this module's share of retained */
     uint64_t base;      /* where file offset 0 is mapped */
     uint64_t lo, hi;    /* address range of the loaded image */
     int loaded, seen;
@@ -62,6 +66,7 @@ struct module {
 static struct module **mods;
 static size_t nmods, capmods;
 static int stale = 1;
+static uint64_t retained;
 
 /* where an ELF image is read from: a file, or the target's memory */
 struct source {
@@ -112,6 +117,7 @@ static void module_clear(struct module *m)
     for (size_t i = 0; i < m->nsyms; i++)
         if (m->syms[i].pretty != m->syms[i].name)
             free(m->syms[i].pretty);
+    retained -= m->held;
     free(m->dwarf_path);
     lines_free(m->lines);
     free(m->syms);
@@ -166,7 +172,7 @@ static void sync_modules(struct target *t)
             }
             if (!(found = calloc(1, sizeof *found)))
                 break;
-            snprintf(found->path, sizeof found->path, "%s", map->name);
+            found->path = map->name;
             found->base = map->start;
             mods[nmods++] = found;
         }
@@ -190,6 +196,27 @@ static void sync_modules(struct target *t)
     nmods = kept;
 }
 
+/* Counts size more bytes against the total; returns 0 if there is no room. */
+static int retain(struct module *m, uint64_t size)
+{
+    if (size > MAX_RETAINED - retained)
+        return 0;
+    retained += size;
+    m->held += size;
+    return 1;
+}
+
+/* Takes ownership of a string table that names will point into. */
+static int keep_strings(struct module *m, char *str, uint64_t size)
+{
+    if (m->nstrtabs == 4 || !retain(m, size)) {
+        free(str);
+        return 0;
+    }
+    m->strtabs[m->nstrtabs++] = str;
+    return 1;
+}
+
 static void add_symbol(struct module *m, uint64_t addr, uint64_t size,
                        const char *name, int global, int guessed, int dynamic,
                        int code)
@@ -203,6 +230,8 @@ static void add_symbol(struct module *m, uint64_t addr, uint64_t size,
         m->syms = p;
         m->capsyms = cap;
     }
+    if (!retain(m, sizeof *m->syms))
+        return;
     m->syms[m->nsyms++] = (struct sym){ addr, size, name, global, guessed,
                                         dynamic, code, NULL };
 }
@@ -218,6 +247,8 @@ static void add_reloc(struct module *m, uint64_t slot, const char *name)
         m->relocs = p;
         m->caprelocs = cap;
     }
+    if (!retain(m, sizeof *m->relocs))
+        return;
     m->relocs[m->nrelocs++] = (struct reloc){ slot, name };
 }
 
@@ -349,12 +380,11 @@ static void load_dynamic(struct module *m, const struct source *mem,
                          const Elf64_Phdr *ph, int nph, uint64_t bias,
                          const struct dynamic *d)
 {
-    if (!d->symtab || !d->strtab || m->nstrtabs == 4)
+    if (!d->symtab || !d->strtab)
         return;
     char *str = source_load(mem, d->strtab - mem->base, d->strsz);
-    if (!str)
+    if (!str || !keep_strings(m, str, d->strsz))
         return;
-    m->strtabs[m->nstrtabs++] = str; /* names point into it */
 
     struct {
         uint64_t addr, size;
@@ -399,7 +429,7 @@ static void load_symtab(struct module *m, const struct source *file,
                         const Elf64_Phdr *ph, int nph, uint64_t bias)
 {
     const Elf64_Shdr *st = &sh[index];
-    if (st->sh_link >= nsh || m->nstrtabs == 4)
+    if (st->sh_link >= nsh)
         return;
     uint64_t strsize = sh[st->sh_link].sh_size;
     char *str = source_load(file, sh[st->sh_link].sh_offset, strsize);
@@ -409,7 +439,10 @@ static void load_symtab(struct module *m, const struct source *file,
         free(syms);
         return;
     }
-    m->strtabs[m->nstrtabs++] = str;
+    if (!keep_strings(m, str, strsize)) {
+        free(syms);
+        return;
+    }
     for (size_t i = 0; i < st->sh_size / sizeof *syms; i++) {
         uint16_t x = syms[i].st_shndx;
         uint64_t end = x < nsh ? sh[x].sh_addr + sh[x].sh_size : 0;
@@ -502,7 +535,7 @@ static int by_slot(const void *a, const void *b)
 
 static int open_image(const struct target *t, const char *path)
 {
-    char full[600];
+    char full[PATH_SIZE];
     size_t len = strlen(path);
     if (len > 10 && !strcmp(path + len - 10, " (deleted)"))
         /* only the executable can still be reached; headers are checked */
@@ -639,7 +672,7 @@ static void load_sections(struct target *t, struct module *m,
 
     check_sections(m, &file, &eh, sh, ph, bias, d);
     if (file.fd >= 0 && has_section(&file, &eh, sh, ".debug_line")) {
-        char full[600];
+        char full[PATH_SIZE];
         snprintf(full, sizeof full, "/proc/%d/root%s", (int)t->pid, m->path);
         m->dwarf_path = strdup(full);
     }
@@ -840,34 +873,92 @@ int sym_source(struct target *t, uint64_t addr, const char **file,
     return m->lines ? lines_lookup(m->lines, addr - m->bias, file, line) : -1;
 }
 
-int sym_source_text(struct target *t, const char *file, unsigned line,
-                    char *out, size_t len)
+static int looks_like_source(const char *file)
 {
-    /* The name comes from the binary: only open what looks like source, so
-     * that a crafted file cannot have us display something else. */
     static const char *const kinds[] = { ".c", ".h", ".cc", ".cpp", ".cxx",
                                          ".hpp", ".rs", ".go", ".s", ".S" };
     const char *dot = strrchr(file, '.');
-    int ok = 0;
     for (size_t i = 0; dot && i < sizeof kinds / sizeof kinds[0]; i++)
-        ok |= !strcmp(dot, kinds[i]);
-    if (!ok || file[0] != '/' || !line)
+        if (!strcmp(dot, kinds[i]))
+            return 1;
+    return 0;
+}
+
+/* the target's effective user and group */
+static int target_ids(pid_t pid, uid_t *uid, gid_t *gid)
+{
+    char path[64], line[256];
+    snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+    FILE *f = fopen(path, "r");
+    int found = 0;
+    unsigned id;
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "Uid: %*u %u", &id) == 1) {
+            *uid = id;
+            found |= 1;
+        } else if (sscanf(line, "Gid: %*u %u", &id) == 1) {
+            *gid = id;
+            found |= 2;
+        }
+    }
+    if (f)
+        fclose(f);
+    return found == 3 ? 0 : -1;
+}
+
+/* Opens a file with no more access than the target itself has. The path comes
+ * from the target's binary and may lead through symlinks anywhere, so when we
+ * are root we become its user for the open. */
+static int open_as_target(const struct target *t, const char *path)
+{
+    uid_t uid = 0;
+    gid_t gid = 0, my_gid = getegid(), groups[256];
+    if (target_ids(t->pid, &uid, &gid) != 0)
+        return -1;
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    if (geteuid() != 0 || uid == 0)
+        return open(path, flags);
+
+    int ngroups = getgroups(256, groups);
+    if (ngroups < 0)
+        return -1;
+    int fd = -1;
+    if (setgroups(0, NULL) == 0 && setegid(gid) == 0 && seteuid(uid) == 0)
+        fd = open(path, flags);
+    /* carrying on with the wrong identity is not an option */
+    if (seteuid(0) != 0 || setegid(my_gid) != 0 ||
+        setgroups((size_t)ngroups, groups) != 0)
+        abort();
+    return fd;
+}
+
+int sym_source_text(struct target *t, const char *file, unsigned line,
+                    char *out, size_t len)
+{
+    /* The name comes from the binary: only open what looks like source. */
+    if (!looks_like_source(file) || file[0] != '/' || !line)
         return -1;
 
-    static char cached[1100];
+    static char cached[PATH_SIZE];
     static char *text;
     static size_t size;
-    char full[1100];
+    char full[PATH_SIZE];
     snprintf(full, sizeof full, "/proc/%d/root%s", (int)t->pid, file);
     if (strcmp(full, cached)) {
         snprintf(cached, sizeof cached, "%s", full);
         free(text);
         text = NULL;
         size = 0;
-        int fd = open(full, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        int fd = open_as_target(t, full);
         struct stat st;
-        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-            st.st_size > 0 && st.st_size < 8 << 20 &&
+        /* what was opened must look like source too, not just the link */
+        char link[64], real[PATH_SIZE];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t n = fd >= 0 ? readlink(link, real, sizeof real - 1) : -1;
+        if (n > 0)
+            real[n] = '\0';
+        if (n > 0 && looks_like_source(real) && fstat(fd, &st) == 0 &&
+            S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < 8 << 20 &&
             (text = malloc(st.st_size))) {
             ssize_t got = read(fd, text, st.st_size);
             size = got > 0 ? (size_t)got : 0;

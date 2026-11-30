@@ -15,11 +15,15 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <locale.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifndef __x86_64__
 #error "psychic only supports x86-64"
@@ -82,6 +86,7 @@ static struct {
     int mem_rows, bpr, map_rows;    /* geometry from the last draw */
     int reg_rows, maps_y;
     uint64_t code_addr[512];        /* instruction on each code row */
+    int ncode_rows;
     int list;                       /* showing references or functions */
     int help;
     char tamper[2048];              /* one line per module that lies */
@@ -668,6 +673,7 @@ static void draw_code(int y, int x, int w, int max)
         n = layout_code(ui.code_top, rows, max, &has_cursor);
     }
     plot_jumps(rows, n, &gutter);
+    ui.ncode_rows = n;
 
     for (int r = 0; r < n; r++) {
         const struct coderow *row = &rows[r];
@@ -1164,7 +1170,7 @@ static void click_memory(int row, int x)
     if (row >= ui.mem_rows)
         return;
     if (ui.mode == M_CODE) {
-        if (row < (int)(sizeof ui.code_addr / sizeof ui.code_addr[0]))
+        if (row < ui.ncode_rows)
             ui.cursor = ui.code_addr[row];
         return;
     }
@@ -1277,11 +1283,75 @@ static void next_mapping(int dir)
     }
 }
 
+static struct timespec capture_began;
+
+static double seconds_since(const struct timespec *then)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - then->tv_sec) + (now.tv_nsec - then->tv_nsec) / 1e9;
+}
+
+/* Has Esc been typed during a capture? This reads the terminal directly:
+ * curses would also draw, and the target we hold may be what shows our output.
+ * Quick captures are left alone, so that typing ahead is not lost. */
+static int escape_typed(void)
+{
+    static double checked;
+    double now = seconds_since(&capture_began);
+    if (now < 0.2)
+        checked = 0;
+    if (now < 0.2 || now - checked < 0.05)
+        return 0;
+    checked = now;
+
+    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+    char keys[64];
+    /* arrows and the mouse send Esc too, followed at once by more */
+    return poll(&p, 1, 0) == 1 && read(STDIN_FILENO, keys, sizeof keys) == 1 &&
+           keys[0] == 27;
+}
+
+/* snapshot_take, with Esc able to abandon it */
+static int capture(struct target *t, pid_t pid, char *err, size_t errlen)
+{
+    struct termios saved, raw;
+    int terminal = tcgetattr(STDIN_FILENO, &saved) == 0;
+    int screen = stdscr && !isendwin();
+
+    if (screen) { /* said before the target is stopped */
+        move(LINES - 1, 0);
+        clrtoeol();
+        addstr("Capturing...  (Esc cancels)");
+        refresh();
+    } else if (isatty(STDERR_FILENO)) {
+        fputs("capturing... (Esc cancels)\r", stderr);
+    }
+    if (terminal) { /* deliver keys without waiting for Enter */
+        raw = saved;
+        raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+        snapshot_on_interrupt(escape_typed);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &capture_began);
+
+    int rc = snapshot_take(t, pid, &quit_flag, err, errlen);
+
+    snapshot_on_interrupt(NULL);
+    if (terminal)
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    if (!screen && isatty(STDERR_FILENO))
+        fputs("\033[K", stderr);
+    return rc;
+}
+
 /* Attach and stay (-s), or copy the target and let go of it. */
 static int open_target(struct target *t, pid_t pid, char *err, size_t errlen)
 {
     if (!stop_mode)
-        return snapshot_take(t, pid, &quit_flag, err, errlen);
+        return capture(t, pid, err, errlen);
     if (target_attach(t, pid, err, errlen) == 0)
         return 0;
     target_detach(t);
@@ -1293,7 +1363,7 @@ static void reload(void)
     if (tg.copy) {
         struct target next;
         char err[320];
-        if (snapshot_take(&next, tg.pid, &quit_flag, err, sizeof err) != 0) {
+        if (capture(&next, tg.pid, err, sizeof err) != 0) {
             snprintf(ui.msg, sizeof ui.msg, "kept old snapshot: %.130s", err);
             return;
         }

@@ -36,20 +36,28 @@ install: psychic psychic.1
 
 # Tests. The library tests are built apart from the program, with sanitizers
 # (make test SANITIZE= turns those off).
-SANITIZE   ?= -fsanitize=address,undefined
+SANITIZE   ?= -fsanitize=address,undefined -fno-sanitize-recover=all
 TEST_FLAGS  = -O1 -g -Wall -Wextra -I.
 CORE        = target.c snapshot.c symbols.c disasm.c unwind.c scan.c fpregs.c \
               readable.c lines.c xref.c
 T           = tests/build
 TARGETS     = $T/t_state $T/t_spin $T/t_elf $T/t_elf.text $T/t_elf.dynsym \
-              $T/t_elf.moved $T/t_ref $T/t_ref.dwarf4 $T/t_ref.gz
+              $T/t_elf.moved $T/t_ref $T/t_ref.dwarf4 $T/t_ref.gz $T/t_eof
 
-test: $T/run $(TARGETS) psychic
+test: $T/run $T/unit_unwind $(TARGETS) psychic
+	$T/unit_unwind
 	$T/run $T
 	tests/ui.sh ./psychic $T/t_state
 
 $T/run: tests/run.c $(CORE) $(wildcard *.h) | $T
 	$(CC) $(TEST_FLAGS) $(SANITIZE) -o $@ tests/run.c $(CORE) -lcapstone -lz -lstdc++
+
+$T/unit_unwind: tests/unit_unwind.c $(CORE) $(wildcard *.h) | $T
+	$(CC) $(TEST_FLAGS) $(SANITIZE) -o $@ tests/unit_unwind.c \
+	    $(filter-out unwind.c,$(CORE)) -lcapstone -lz -lstdc++
+
+$T/t_eof: tests/t_eof.c | $T
+	$(CC) -O1 -o $@ $<
 
 # the targets need exactly these options, whatever CFLAGS says
 $T/t_state: tests/t_state.c | $T

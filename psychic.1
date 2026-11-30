@@ -30,6 +30,8 @@ Quitting detaches from the process.
 The second row shows when the snapshot was taken and how long the target was
 paused for it.
 The pause grows with the amount of memory in use.
+.B Esc
+abandons a capture, keeping the previous snapshot if there is one.
 It is not invisible to the target: some system calls can return
 .B EINTR
 after being interrupted.
@@ -271,6 +273,8 @@ C++ names are demangled, without parameter lists.
 A heading marks the start of each function.
 Source lines are shown where there is DWARF line information, with their text
 if the source file is present.
+A source file is opened with the target user's permissions, so that running as
+root does not show what the target could not read.
 Jumps are drawn as arrows in the margin, with
 .B ^
 or

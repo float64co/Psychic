@@ -3,17 +3,22 @@
  *
  * usage: run BUILD_DIRECTORY */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <elf.h>
 #include <unistd.h>
 
 #include "disasm.h"
+#include "lines.h"
 #include "readable.h"
 #include "scan.h"
 #include "snapshot.h"
@@ -22,6 +27,12 @@
 #include "xref.h"
 
 static int failures, checks;
+
+/* a local variable below is also called link */
+static int link_file(const char *from, const char *to)
+{
+    return link(from, to);
+}
 static const char *dir;
 static volatile sig_atomic_t never_cancel;
 
@@ -437,6 +448,160 @@ static void test_debug_info(void)
     }
 }
 
+static int interrupt_now(void)
+{
+    return 1;
+}
+
+static void test_unreadable_memory(void)
+{
+    puts("unreadable memory and interrupting");
+    struct child c = spawn("t_eof");
+    struct target t;
+    if (take(&t, c.pid) == 0) {
+        /* 64 GB cannot be read: it must be noted briefly and cheaply */
+        CHECK(t.copy->paused_ms < 2000, "held %.0f ms", t.copy->paused_ms);
+        CHECK(t.copy->nbad < 16 && t.copy->n < 100000, "%zu ranges, %zu pages",
+              t.copy->nbad, t.copy->n);
+        CHECK(t.copy->end == UINT64_MAX, "partial");
+        uint8_t b[8], ok[8];
+        target_read(&t, c.addr, b, ok, 8);
+        CHECK(ok[0] && !memcmp(b, "zzq-star", 8), "first page");
+        target_read(&t, c.addr + 4096, b, ok, 8);
+        CHECK(!ok[0], "past the end of the file reads as data");
+        target_read(&t, c.addr + ((uint64_t)32 << 30), b, ok, 8);
+        CHECK(!ok[0], "far past the end reads as data");
+        struct strings s = { 0 };
+        CHECK(strings_scan(&s, &t, NULL, NULL) == 0, "scan");
+        CHECK(count_strings(&s, "zzq-start-of-mapping", ENC_ASCII) == 1,
+              "string on the readable page");
+        strings_free(&s);
+        target_detach(&t);
+    }
+
+    char err[320] = "";
+    snapshot_on_interrupt(interrupt_now);
+    int rc = snapshot_take(&t, c.pid, &never_cancel, err, sizeof err);
+    snapshot_on_interrupt(NULL);
+    CHECK(rc != 0 && strstr(err, "interrupted"), "interrupt: %d %s", rc, err);
+    CHECK(tracer_of(c.pid) == 0, "still traced after interrupting");
+    if (rc == 0)
+        target_detach(&t);
+    reap(c);
+}
+
+/* a line table consisting of the given .debug_line bytes */
+static struct linetable *lines_from(const void *data, size_t len)
+{
+    static const char names[] = "\0.shstrtab\0.debug_line";
+    Elf64_Ehdr eh = { .e_ident = { 0x7f, 'E', 'L', 'F', ELFCLASS64 },
+                      .e_shentsize = sizeof(Elf64_Shdr), .e_shnum = 3,
+                      .e_shstrndx = 1, .e_shoff = sizeof eh };
+    Elf64_Shdr sh[3] = { { 0 } };
+    sh[1] = (Elf64_Shdr){ .sh_name = 1, .sh_type = SHT_STRTAB,
+                          .sh_offset = sizeof eh + sizeof sh,
+                          .sh_size = sizeof names };
+    sh[2] = (Elf64_Shdr){ .sh_name = 11, .sh_type = SHT_PROGBITS,
+                          .sh_offset = sh[1].sh_offset + sizeof names,
+                          .sh_size = len };
+    int fd = memfd_create("lines", 0);
+    struct linetable *t = NULL;
+    if (fd >= 0 && write(fd, &eh, sizeof eh) == sizeof eh &&
+        write(fd, sh, sizeof sh) == sizeof sh &&
+        write(fd, names, sizeof names) == sizeof names &&
+        write(fd, data, len) == (ssize_t)len)
+        t = lines_load(fd);
+    if (fd >= 0)
+        close(fd);
+    return t;
+}
+
+static void test_hostile_lines(void)
+{
+    puts("hostile line tables");
+    /* advance_line by the largest value, twice (the sanitizer judges) */
+    static const uint8_t overflow[] = {
+        50, 0, 0, 0, 4, 0, 20, 0, 0, 0, 1, 1, 1, 0xfb, 14, 13,
+        0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+        3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+        3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+        1, 0x13,
+    };
+    lines_free(lines_from(overflow, sizeof overflow));
+
+    /* 20000 units each claiming 4096 files made of no bytes at all */
+    static const uint8_t unit[] = {
+        20, 0, 0, 0, 5, 0, 8, 0, 12, 0, 0, 0, 1, 1, 1, 0xfb, 14, 1,
+        0, 0x80, 0x20, 0, 0x80, 0x20,
+    };
+    size_t count = 20000, size = count * sizeof unit;
+    uint8_t *many = malloc(size);
+    for (size_t i = 0; many && i < count; i++)
+        memcpy(many + i * sizeof unit, unit, sizeof unit);
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    if (many)
+        lines_free(lines_from(many, size));
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    double took = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+    CHECK(took < 0.5, "empty entries took %.2f s", took);
+    free(many);
+}
+
+static void test_source_files(void)
+{
+    puts("source files and long paths");
+    struct target self = { .pid = getpid() };
+    char root[4096], real[4200], link[4200], other[4200], out[64];
+    if (!realpath(dir, root))
+        return;
+    snprintf(real, sizeof real, "%s/zzq-source.c", root);
+    snprintf(other, sizeof other, "%s/zzq-private", root);
+    snprintf(link, sizeof link, "%s/zzq-link.c", root);
+    unlink(link);
+    FILE *f = fopen(real, "w");
+    if (f) {
+        fputs("int zzq;\n", f);
+        fclose(f);
+    }
+    f = fopen(other, "w");
+    if (f) {
+        fputs("not source\n", f);
+        fclose(f);
+    }
+    CHECK(sym_source_text(&self, real, 1, out, sizeof out) == 0 &&
+              !strcmp(out, "int zzq;"), "real source");
+    CHECK(symlink(other, link) == 0, "symlink");
+    CHECK(sym_source_text(&self, link, 1, out, sizeof out) != 0,
+          "a link named .c showed another file: %s", out);
+
+    /* a program whose path is far longer than 255 characters */
+    char part[201], deep[8192], from[8192];
+    memset(part, 'a', 200);
+    part[200] = '\0';
+    snprintf(deep, sizeof deep, "%s/%s", root, part);
+    mkdir(deep, 0700);
+    snprintf(deep, sizeof deep, "%s/%s/%s", root, part, part);
+    mkdir(deep, 0700);
+    snprintf(deep, sizeof deep, "%s/%s/%s/t_state", root, part, part);
+    snprintf(from, sizeof from, "%s/t_state", root);
+    unlink(deep);
+    CHECK(link_file(from, deep) == 0, "hard link");
+    char relative[512];
+    snprintf(relative, sizeof relative, "%s/%s/t_state", part, part);
+    struct child c = spawn(relative);
+    struct target t;
+    if (take(&t, c.pid) == 0) {
+        uint64_t a = 0;
+        CHECK(!sym_find(&t, "middle", &a), "no symbols with a long path");
+        const struct mapping *m = target_find_map(&t, a);
+        CHECK(m && strlen(m->name) > 400, "mapping name was cut short");
+        target_detach(&t);
+    }
+    sym_free();
+    reap(c);
+}
+
 /* the names in want appear in the thread's stack, in this order */
 static int stack_has(struct target *t, pid_t tid, const char *const *want)
 {
@@ -591,6 +756,9 @@ int main(int argc, char **argv)
     test_debug_info();
     test_disassembly();
     test_tampered_elf();
+    test_unreadable_memory();
+    test_hostile_lines();
+    test_source_files();
 
     dis_close();
     printf("%d checks, %d failed\n", checks, failures);

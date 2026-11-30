@@ -275,8 +275,13 @@ static void parse_unit(struct linetable *t, struct cur c, int offset_size,
             for (uint64_t i = 0; i < count && !c.bad && i < MAX_DIRS; i++) {
                 const char *path = "?";
                 uint64_t d = 0;
+                const uint8_t *before = c.p;
                 entry(&c, format, nformat, offset_size, line_str, str, &path,
                       &d);
+                if (c.p == before) /* a count of entries made of nothing */
+                    c.bad = 1;
+                if (c.bad)
+                    break;
                 if (!pass)
                     dirs[ndirs++] = path;
                 else
@@ -290,7 +295,7 @@ static void parse_unit(struct linetable *t, struct cur c, int offset_size,
     c.p = program;
 
     uint64_t addr = 0, file = 1;
-    int64_t line = 1;
+    uint64_t line = 1; /* unsigned: hostile advances must not overflow */
     size_t start = t->n;
     while (c.p < c.end && !c.bad) {
         unsigned op = (unsigned)take(&c, 1);
@@ -298,7 +303,8 @@ static void parse_unit(struct linetable *t, struct cur c, int offset_size,
         if (op >= opcode_base) {
             unsigned adjusted = op - opcode_base;
             addr += (uint64_t)(adjusted / line_range) * min_inst;
-            line += line_base + (int)(adjusted % line_range);
+            line += (uint64_t)(int64_t)(line_base +
+                                        (int)(adjusted % line_range));
             emit = 1;
         } else if (op == 0) {
             uint64_t len = uleb(&c);
@@ -323,7 +329,7 @@ static void parse_unit(struct linetable *t, struct cur c, int offset_size,
             switch (op) {
             case 1: emit = 1; break;
             case 2: addr += uleb(&c) * min_inst; break;
-            case 3: line += sleb(&c); break;
+            case 3: line += (uint64_t)sleb(&c); break;
             case 4: file = uleb(&c); break;
             case 8:
                 addr += (uint64_t)((255 - opcode_base) / line_range) *

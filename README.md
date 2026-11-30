@@ -45,7 +45,8 @@ readable memory are copied, then detached. You browse the copy while the target
 runs. `r` takes a new snapshot, and differences from the last one show in red.
 The second row shows when it was taken and how long the target was paused.
 
-The pause grows with the amount of memory in use. It is not invisible: some
+The pause grows with the amount of memory in use, and `Esc` abandons a capture
+that is taking too long. It is not invisible: some
 system calls can return `EINTR` after being interrupted. The copy lives in
 psychic's memory and is limited to half of what is available; beyond that it is
 marked PARTIAL.
@@ -105,7 +106,7 @@ The code view also shows:
 
 - a heading where each function starts;
 - source file, line and text, if the binary has DWARF line information and the
-  source file is present;
+  source file is present and readable by the target's own user;
 - jump arrows in the margin, with `^` or `v` for jumps that leave the screen;
 - at `rip`, what the operands currently hold, and the first three arguments of
   a call.
