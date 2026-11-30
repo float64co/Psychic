@@ -5,6 +5,8 @@
 
 #include <capstone/capstone.h>
 #include <inttypes.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -171,8 +173,9 @@ void dis_one(struct target *t, uint64_t addr, struct insn *out, int annotate)
         return;
 
     /* copy what is needed: name_of() reuses the decoder */
-    int branch = cs_insn_group(handle, ci, CS_GRP_JUMP) ||
-                 cs_insn_group(handle, ci, CS_GRP_CALL);
+    out->is_jump = cs_insn_group(handle, ci, CS_GRP_JUMP);
+    out->is_call = cs_insn_group(handle, ci, CS_GRP_CALL);
+    int branch = out->is_jump || out->is_call;
     cs_x86 x = ci->detail->x86;
 
     for (int i = 0; i < x.op_count; i++) {
@@ -277,4 +280,135 @@ uint64_t dis_back(struct target *t, uint64_t addr, int count)
     free(code);
     free(ok);
     return result;
+}
+
+/* the value of a general register, by Capstone's name for it */
+static int register_value(const struct user_regs_struct *u, const char *name,
+                          uint64_t *v)
+{
+    static const struct {
+        const char *q, *d, *w, *b;
+        size_t off;
+    } regs[] = {
+#define R(q, d, w, b) { #q, #d, #w, #b, offsetof(struct user_regs_struct, q) }
+        R(rax, eax, ax, al), R(rbx, ebx, bx, bl), R(rcx, ecx, cx, cl),
+        R(rdx, edx, dx, dl), R(rsi, esi, si, sil), R(rdi, edi, di, dil),
+        R(rbp, ebp, bp, bpl), R(rsp, esp, sp, spl), R(r8, r8d, r8w, r8b),
+        R(r9, r9d, r9w, r9b), R(r10, r10d, r10w, r10b),
+        R(r11, r11d, r11w, r11b), R(r12, r12d, r12w, r12b),
+        R(r13, r13d, r13w, r13b), R(r14, r14d, r14w, r14b),
+        R(r15, r15d, r15w, r15b),
+#undef R
+    };
+    if (!name)
+        return -1;
+    for (size_t i = 0; i < sizeof regs / sizeof regs[0]; i++) {
+        uint64_t full, mask;
+        if (!strcmp(name, regs[i].q))
+            mask = ~(uint64_t)0;
+        else if (!strcmp(name, regs[i].d))
+            mask = 0xffffffff;
+        else if (!strcmp(name, regs[i].w))
+            mask = 0xffff;
+        else if (!strcmp(name, regs[i].b))
+            mask = 0xff;
+        else
+            continue;
+        memcpy(&full, (const char *)u + regs[i].off, 8);
+        *v = full & mask;
+        return 0;
+    }
+    return -1;
+}
+
+/* appends "-> name" or a string preview, if v is an address */
+static void explain(struct target *t, uint64_t v, char *out, size_t len)
+{
+    char what[256] = "";
+    size_t used = strlen(out);
+    if (!target_find_map(t, v) || used + 4 >= len)
+        return;
+    if (string_at(t, v, what, sizeof what) != 0)
+        name_of(t, v, what, sizeof what);
+    if (what[0])
+        snprintf(out + used, len - used, " %s", what);
+}
+
+__attribute__((format(printf, 3, 4)))
+static void append(char *out, size_t len, const char *fmt, ...)
+{
+    size_t used = strlen(out);
+    va_list ap;
+    va_start(ap, fmt);
+    if (used < len)
+        vsnprintf(out + used, len - used, fmt, ap);
+    va_end(ap);
+}
+
+void dis_live(struct target *t, uint64_t addr,
+              const struct user_regs_struct *u, char *out, size_t len)
+{
+    out[0] = '\0';
+    uint8_t b[MAX_INSN];
+    int n = decode(b, fetch(t, addr, b, sizeof b), addr);
+    if (!n)
+        return;
+    int call = cs_insn_group(handle, ci, CS_GRP_CALL);
+    int is_lea = ci->id == X86_INS_LEA;
+    cs_x86 x = ci->detail->x86;
+
+    for (int i = 0; i < x.op_count; i++) {
+        const cs_x86_op *op = &x.operands[i];
+        uint64_t v;
+        if (op->type == X86_OP_REG) {
+            const char *name = cs_reg_name(handle, op->reg);
+            if (register_value(u, name, &v) != 0)
+                continue;
+            append(out, len, "%s%s=0x%" PRIx64, out[0] ? "  " : "", name, v);
+            explain(t, v, out, len);
+        } else if (op->type == X86_OP_MEM) {
+            uint64_t ea = (uint64_t)op->mem.disp, part;
+            if (op->mem.base == X86_REG_RIP)
+                continue; /* the note already names those */
+            if (op->mem.base != X86_REG_INVALID) {
+                if (register_value(u, cs_reg_name(handle, op->mem.base),
+                                   &part) != 0)
+                    continue;
+                ea += part;
+            }
+            if (op->mem.index != X86_REG_INVALID) {
+                if (register_value(u, cs_reg_name(handle, op->mem.index),
+                                   &part) != 0)
+                    continue;
+                ea += part * op->mem.scale;
+            }
+            if (op->mem.segment == X86_REG_FS)
+                ea += u->fs_base;
+            else if (op->mem.segment == X86_REG_GS)
+                ea += u->gs_base;
+            append(out, len, "%s[0x%" PRIx64 "]", out[0] ? "  " : "", ea);
+            if (is_lea) { /* lea computes the address without reading */
+                explain(t, ea, out, len);
+                continue;
+            }
+            uint8_t mem[8] = { 0 };
+            size_t size = op->size <= 8 ? op->size : 8;
+            if (fetch(t, ea, mem, size) == size) {
+                memcpy(&v, mem, 8);
+                append(out, len, "=0x%" PRIx64, v);
+                if (size == 8)
+                    explain(t, v, out, len);
+            }
+        }
+    }
+
+    if (call) { /* the first arguments, where they look like something */
+        const char *names[] = { "rdi", "rsi", "rdx" };
+        uint64_t args[] = { u->rdi, u->rsi, u->rdx };
+        append(out, len, "%sargs:", out[0] ? "  " : "");
+        for (int i = 0; i < 3; i++) {
+            append(out, len, " %s=0x%" PRIx64, names[i], args[i]);
+            explain(t, args[i], out, len);
+        }
+    }
 }

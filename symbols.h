@@ -14,7 +14,18 @@ struct symhit {
 void sym_maps_changed(void);
 void sym_free(void);
 
-/* Returns 0 if addr lies inside a known symbol. */
+/* Source file and line of the code at addr, if there is debug information. */
+int  sym_source(struct target *t, uint64_t addr, const char **file,
+                unsigned *line);
+/* The text of that line, if the source file can be found. */
+int  sym_source_text(struct target *t, const char *file, unsigned line,
+                     char *out, size_t len);
+/* Calls fn for every function symbol of every module, in address order. */
+typedef void (*sym_visit)(uint64_t addr, const char *module, const char *name,
+                          void *arg);
+void sym_functions(struct target *t, sym_visit fn, void *arg);
+
+/* Returns 0 if addr lies inside a known symbol. C++ names come demangled. */
 int  sym_lookup(struct target *t, uint64_t addr, struct symhit *hit);
 int  sym_find(struct target *t, const char *name, uint64_t *addr);
 /* Name of the import that is bound through the GOT slot, or NULL. */

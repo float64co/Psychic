@@ -7,6 +7,7 @@
  * lies. All of this is untrusted input. */
 #define _GNU_SOURCE
 #include "symbols.h"
+#include "lines.h"
 
 #include <elf.h>
 #include <fcntl.h>
@@ -19,12 +20,18 @@
 
 #define MAX_SECTION ((uint64_t)256 << 20)
 
+/* from the C++ runtime */
+extern char *__cxa_demangle(const char *name, char *out, size_t *len,
+                            int *status);
+
 struct sym {
     uint64_t addr, size;
     const char *name;
     int global;
     int guessed; /* no size recorded: this one is an upper bound */
     int dynamic; /* from the table the loader uses */
+    int code;    /* a function */
+    char *pretty; /* demangled form, once asked for */
 };
 
 struct reloc {
@@ -46,6 +53,10 @@ struct module {
     int nstrtabs;
     char finding[128]; /* first way the section headers lie */
     int nfindings;
+    uint64_t bias;
+    char *dwarf_path;  /* the file holding line numbers, if any */
+    struct linetable *lines;
+    int lines_tried;
 };
 
 static struct module **mods;
@@ -98,6 +109,11 @@ static const char *base_name(const char *path)
 
 static void module_clear(struct module *m)
 {
+    for (size_t i = 0; i < m->nsyms; i++)
+        if (m->syms[i].pretty != m->syms[i].name)
+            free(m->syms[i].pretty);
+    free(m->dwarf_path);
+    lines_free(m->lines);
     free(m->syms);
     free(m->relocs);
     for (int i = 0; i < m->nstrtabs; i++)
@@ -175,7 +191,8 @@ static void sync_modules(struct target *t)
 }
 
 static void add_symbol(struct module *m, uint64_t addr, uint64_t size,
-                       const char *name, int global, int guessed, int dynamic)
+                       const char *name, int global, int guessed, int dynamic,
+                       int code)
 {
     if (m->nsyms == m->capsyms) {
         size_t cap = m->capsyms ? m->capsyms * 2 : 256;
@@ -186,8 +203,8 @@ static void add_symbol(struct module *m, uint64_t addr, uint64_t size,
         m->syms = p;
         m->capsyms = cap;
     }
-    m->syms[m->nsyms++] =
-        (struct sym){ addr, size, name, global, guessed, dynamic };
+    m->syms[m->nsyms++] = (struct sym){ addr, size, name, global, guessed,
+                                        dynamic, code, NULL };
 }
 
 static void add_reloc(struct module *m, uint64_t slot, const char *name)
@@ -322,7 +339,8 @@ static void add_elf_symbol(struct module *m, const Elf64_Phdr *ph, int nph,
         size = end - y->st_value < 4096 ? end - y->st_value : 4096;
     }
     add_symbol(m, bias + y->st_value, size, name,
-               ELF64_ST_BIND(y->st_info) != STB_LOCAL, !y->st_size, dynamic);
+               ELF64_ST_BIND(y->st_info) != STB_LOCAL, !y->st_size, dynamic,
+               type != STT_OBJECT);
 }
 
 /* Imports and exports, found the way the dynamic loader finds them. Section
@@ -501,6 +519,101 @@ static int open_image(const struct target *t, const char *path)
     return fd;
 }
 
+/* the GNU build ID as hex, from the notes in memory */
+static void build_id(const struct source *mem, const Elf64_Phdr *ph, int nph,
+                     uint64_t bias, char *out, size_t len)
+{
+    out[0] = '\0';
+    for (int i = 0; i < nph; i++) {
+        if (ph[i].p_type != PT_NOTE || ph[i].p_filesz > 4096)
+            continue;
+        unsigned char *p = source_load(mem, bias + ph[i].p_vaddr - mem->base,
+                                       ph[i].p_filesz);
+        for (size_t at = 0; p && at + 12 <= ph[i].p_filesz;) {
+            Elf64_Nhdr n;
+            memcpy(&n, p + at, sizeof n);
+            size_t name = at + 12, desc = name + ((n.n_namesz + 3) & ~3u);
+            if (n.n_namesz > 4096 || n.n_descsz > 4096 ||
+                desc + n.n_descsz > ph[i].p_filesz)
+                break;
+            if (n.n_type == NT_GNU_BUILD_ID && n.n_namesz == 4 &&
+                !memcmp(p + name, "GNU", 4) && n.n_descsz * 2 < len) {
+                for (unsigned k = 0; k < n.n_descsz; k++)
+                    snprintf(out + 2 * k, 3, "%02x", p[desc + k]);
+                free(p);
+                return;
+            }
+            at = desc + ((n.n_descsz + 3) & ~3u);
+        }
+        free(p);
+    }
+}
+
+/* Opens /usr/lib/debug/.build-id/xx/rest.debug, as the target sees it or
+ * failing that as we do. The ID names the exact build. */
+static int open_debug(const struct target *t, const char *id, char *path,
+                      size_t len)
+{
+    if (strlen(id) < 4)
+        return -1;
+    for (int host = 0; host < 2; host++) {
+        char root[32] = "";
+        if (!host)
+            snprintf(root, sizeof root, "/proc/%d/root", (int)t->pid);
+        snprintf(path, len, "%s/usr/lib/debug/.build-id/%.2s/%s.debug", root,
+                 id, id + 2);
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+            return fd;
+        if (fd >= 0)
+            close(fd);
+    }
+    return -1;
+}
+
+static int has_section(const struct source *file, const Elf64_Ehdr *eh,
+                       const Elf64_Shdr *sh, const char *want)
+{
+    if (eh->e_shstrndx >= eh->e_shnum)
+        return 0;
+    uint64_t len = sh[eh->e_shstrndx].sh_size;
+    char *names = source_load(file, sh[eh->e_shstrndx].sh_offset, len);
+    int found = 0;
+    for (int i = 0; names && i < eh->e_shnum && !found; i++)
+        found = sh[i].sh_name < len && sh[i].sh_type != SHT_NOBITS &&
+                !strcmp(names + sh[i].sh_name, want);
+    free(names);
+    return found;
+}
+
+/* a stripped file's full symbols and line numbers may be kept alongside */
+static void load_debug_file(struct target *t, struct module *m,
+                            const char *id, const Elf64_Phdr *ph, int nph,
+                            uint64_t bias)
+{
+    char path[512];
+    struct source file = { -1, t, 0 };
+    if ((file.fd = open_debug(t, id, path, sizeof path)) < 0)
+        return;
+    Elf64_Ehdr eh;
+    Elf64_Shdr *sh = NULL;
+    if (source_read(&file, 0, &eh, sizeof eh) == 0 &&
+        !memcmp(eh.e_ident, ELFMAG, SELFMAG) &&
+        eh.e_ident[EI_CLASS] == ELFCLASS64 && eh.e_shentsize == sizeof *sh &&
+        eh.e_shnum && eh.e_shnum <= 4096 &&
+        (sh = source_load(&file, eh.e_shoff,
+                          (uint64_t)eh.e_shnum * sizeof *sh))) {
+        for (size_t i = 0; i < eh.e_shnum; i++)
+            if (sh[i].sh_type == SHT_SYMTAB)
+                load_symtab(m, &file, sh, eh.e_shnum, i, ph, nph, bias);
+        if (!m->dwarf_path && has_section(&file, &eh, sh, ".debug_line"))
+            m->dwarf_path = strdup(path);
+    }
+    free(sh);
+    close(file.fd);
+}
+
 /* .symtab and the section checks, which need the section header table */
 static void load_sections(struct target *t, struct module *m,
                           const struct source *mem, const Elf64_Ehdr *mapped,
@@ -525,6 +638,11 @@ static void load_sections(struct target *t, struct module *m,
         goto done;
 
     check_sections(m, &file, &eh, sh, ph, bias, d);
+    if (file.fd >= 0 && has_section(&file, &eh, sh, ".debug_line")) {
+        char full[600];
+        snprintf(full, sizeof full, "/proc/%d/root%s", (int)t->pid, m->path);
+        m->dwarf_path = strdup(full);
+    }
     for (size_t i = 0; i < eh.e_shnum; i++)
         if (sh[i].sh_type == SHT_SYMTAB)
             load_symtab(m, &file, sh, eh.e_shnum, i, ph, eh.e_phnum, bias);
@@ -576,6 +694,10 @@ static void load_module(struct target *t, struct module *m)
         read_dynamic(&mem, m, ph, eh.e_phnum, bias, &d);
         load_dynamic(m, &mem, ph, eh.e_phnum, bias, &d);
         load_sections(t, m, &mem, &eh, ph, bias, &d);
+        m->bias = bias;
+        char id[128];
+        build_id(&mem, ph, eh.e_phnum, bias, id, sizeof id);
+        load_debug_file(t, m, id, ph, eh.e_phnum, bias);
     }
     free(ph);
 
@@ -629,6 +751,32 @@ static struct module *module_at(struct target *t, uint64_t addr)
     return NULL;
 }
 
+/* the name to show: demangled, without the parameter list */
+static const char *pretty_name(struct sym *s)
+{
+    if (s->pretty)
+        return s->pretty;
+    s->pretty = (char *)s->name;
+    if (s->name[0] != '_' || s->name[1] != 'Z' || strlen(s->name) > 1024)
+        return s->pretty;
+    int status;
+    char *d = __cxa_demangle(s->name, NULL, NULL, &status);
+    if (!d || status)
+        return s->pretty;
+    char *close = strrchr(d, ')');
+    if (close && (!close[1] || !strcmp(close + 1, " const"))) {
+        int depth = 0;
+        for (char *c = close; c > d; c--) {
+            depth += (*c == ')') - (*c == '(');
+            if (!depth) {
+                *c = '\0';
+                break;
+            }
+        }
+    }
+    return s->pretty = d;
+}
+
 int sym_lookup(struct target *t, uint64_t addr, struct symhit *hit)
 {
     struct module *m = module_at(t, addr);
@@ -645,10 +793,10 @@ int sym_lookup(struct target *t, uint64_t addr, struct symhit *hit)
     }
     /* look back a little: a small symbol may sit inside a larger one */
     for (int back = 0; lo > 0 && back < 8; lo--, back++) {
-        const struct sym *s = &m->syms[lo - 1];
+        struct sym *s = &m->syms[lo - 1];
         uint64_t off = addr - s->addr;
         if (off < s->size && (!s->guessed || !back)) {
-            *hit = (struct symhit){ s->name, base_name(m->path), s->addr,
+            *hit = (struct symhit){ pretty_name(s), base_name(m->path), s->addr,
                                     s->guessed ? 0 : s->size, off };
             return 0;
         }
@@ -663,13 +811,105 @@ int sym_find(struct target *t, const char *name, uint64_t *addr)
         struct module *m = mods[i];
         if (!m->loaded)
             load_module(t, m);
+        int qualified = strstr(name, "::") != NULL;
         for (size_t k = 0; k < m->nsyms; k++)
-            if (!strcmp(m->syms[k].name, name)) {
+            if (!strcmp(m->syms[k].name, name) ||
+                (qualified && !strcmp(pretty_name(&m->syms[k]), name))) {
                 *addr = m->syms[k].addr;
                 return 0;
             }
     }
     return -1;
+}
+
+int sym_source(struct target *t, uint64_t addr, const char **file,
+               unsigned *line)
+{
+    struct module *m = module_at(t, addr);
+    if (!m || !m->dwarf_path)
+        return -1;
+    if (!m->lines_tried) {
+        m->lines_tried = 1;
+        int fd = open(m->dwarf_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+            m->lines = lines_load(fd);
+        if (fd >= 0)
+            close(fd);
+    }
+    return m->lines ? lines_lookup(m->lines, addr - m->bias, file, line) : -1;
+}
+
+int sym_source_text(struct target *t, const char *file, unsigned line,
+                    char *out, size_t len)
+{
+    /* The name comes from the binary: only open what looks like source, so
+     * that a crafted file cannot have us display something else. */
+    static const char *const kinds[] = { ".c", ".h", ".cc", ".cpp", ".cxx",
+                                         ".hpp", ".rs", ".go", ".s", ".S" };
+    const char *dot = strrchr(file, '.');
+    int ok = 0;
+    for (size_t i = 0; dot && i < sizeof kinds / sizeof kinds[0]; i++)
+        ok |= !strcmp(dot, kinds[i]);
+    if (!ok || file[0] != '/' || !line)
+        return -1;
+
+    static char cached[1100];
+    static char *text;
+    static size_t size;
+    char full[1100];
+    snprintf(full, sizeof full, "/proc/%d/root%s", (int)t->pid, file);
+    if (strcmp(full, cached)) {
+        snprintf(cached, sizeof cached, "%s", full);
+        free(text);
+        text = NULL;
+        size = 0;
+        int fd = open(full, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size > 0 && st.st_size < 8 << 20 &&
+            (text = malloc(st.st_size))) {
+            ssize_t got = read(fd, text, st.st_size);
+            size = got > 0 ? (size_t)got : 0;
+        }
+        if (fd >= 0)
+            close(fd);
+    }
+    size_t at = 0;
+    for (unsigned n = 1; at < size && n < line; at++)
+        n += text[at] == '\n';
+    if (at >= size)
+        return -1;
+    size_t o = 0;
+    for (; at < size && text[at] != '\n' && o + 1 < len; at++) {
+        unsigned char c = (unsigned char)text[at];
+        out[o++] = c == '\t' ? ' ' : c < 0x20 || c == 0x7f ? '?' : (char)c;
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+static int module_by_base(const void *a, const void *b)
+{
+    uint64_t x = (*(struct module *const *)a)->base;
+    uint64_t y = (*(struct module *const *)b)->base;
+    return (x > y) - (x < y);
+}
+
+void sym_functions(struct target *t, sym_visit fn, void *arg)
+{
+    sync_modules(t);
+    if (nmods)
+        qsort(mods, nmods, sizeof *mods, module_by_base);
+    for (size_t i = 0; i < nmods; i++) {
+        struct module *m = mods[i];
+        if (!m->loaded)
+            load_module(t, m);
+        for (size_t k = 0; k < m->nsyms; k++)
+            if (m->syms[k].code)
+                fn(m->syms[k].addr, base_name(m->path),
+                   pretty_name(&m->syms[k]), arg);
+    }
 }
 
 const char *sym_got_name(struct target *t, uint64_t slot)

@@ -4,6 +4,7 @@
 #include "stackview.h"
 #include "symbols.h"
 #include "fpview.h"
+#include "listview.h"
 #include "snapshot.h"
 #include "strview.h"
 #include "target.h"
@@ -59,6 +60,7 @@ static struct {
     struct {
         uint64_t cursor;
         enum mem_mode mode;
+        int from_list; /* going back returns to the list */
     } history[HISTORY];
     int nhistory;
     int reg_sel, reg_top;
@@ -80,6 +82,7 @@ static struct {
     int mem_rows, bpr, map_rows;    /* geometry from the last draw */
     int reg_rows, maps_y;
     uint64_t code_addr[512];        /* instruction on each code row */
+    int list;                       /* showing references or functions */
     int help;
     char tamper[2048];              /* one line per module that lies */
     int ntampered;
@@ -198,6 +201,7 @@ static void jump_as(uint64_t addr, enum mem_mode mode)
         ui.nhistory--;
     }
     ui.history[ui.nhistory].cursor = ui.cursor;
+    ui.history[ui.nhistory].from_list = 0;
     ui.history[ui.nhistory++].mode = ui.mode;
     ui.mode = mode;
     ui.cursor = mode == M_WORDS ? addr & ~(uint64_t)7 : addr;
@@ -221,6 +225,7 @@ static void back(void)
     ui.cursor = ui.history[--ui.nhistory].cursor;
     ui.mode = ui.history[ui.nhistory].mode;
     ui.top = ui.cursor & ~(uint64_t)7;
+    ui.list = ui.history[ui.nhistory].from_list;
 }
 
 static void cycle_mode(void)
@@ -503,33 +508,242 @@ static void scroll_code(int rows)
     ui.code_top = dis_back(&tg, ui.cursor, rows / 3);
 }
 
-static void draw_code(int y, int x, int w, int rows)
+#define MAX_CODE_ROWS 256
+#define GUTTER 4 /* three lanes for jump arrows and their heads */
+
+/* one screen line of the code view */
+struct coderow {
+    enum { ROW_INSN, ROW_FUNCTION, ROW_SOURCE } kind;
+    uint64_t addr; /* for headings, the instruction they introduce */
+    struct insn in;
+    char text[256];
+};
+
+/* Lays out up to max rows starting at the instruction at top. Returns the
+ * number used, and sets *has_cursor if the cursor's instruction is there. */
+static int layout_code(uint64_t top, struct coderow *rows, int max,
+                       int *has_cursor)
 {
-    scroll_code(rows);
-    uint64_t a = ui.code_top;
-    for (int r = 0; r < rows; r++) {
+    const char *last_file = NULL;
+    unsigned last_line = 0;
+    int n = 0;
+    *has_cursor = 0;
+
+    for (uint64_t a = top; n < max;) {
+        struct symhit h;
+        int named = sym_lookup(&tg, a, &h) == 0;
+        if (named && !h.offset) {
+            rows[n].kind = ROW_FUNCTION;
+            rows[n].addr = a;
+            snprintf(rows[n].text, sizeof rows[n].text, "%s:", h.name);
+            n++;
+        }
+        const char *file;
+        unsigned line;
+        if (n < max && sym_source(&tg, a, &file, &line) == 0 &&
+            (file != last_file || line != last_line)) {
+            const char *slash = strrchr(file, '/');
+            char source[200] = "";
+            sym_source_text(&tg, file, line, source, sizeof source);
+            const char *code = source;
+            while (*code == ' ')
+                code++;
+            rows[n].kind = ROW_SOURCE;
+            rows[n].addr = a;
+            snprintf(rows[n].text, sizeof rows[n].text, "%.40s:%u  %s",
+                     slash ? slash + 1 : file, line, code);
+            n++;
+            last_file = file;
+            last_line = line;
+        }
+        if (n >= max)
+            break;
+        rows[n].kind = ROW_INSN;
+        rows[n].addr = a;
+        dis_one(&tg, a, &rows[n].in, 1);
+        *has_cursor |= a == ui.cursor;
+        a += rows[n].in.len;
+        n++;
+    }
+    return n;
+}
+
+struct gutter {
+    chtype cell[MAX_CODE_ROWS][GUTTER];
+    int strong[MAX_CODE_ROWS][GUTTER];
+};
+
+/* Draws jumps between visible instructions as lines in the margin, and marks
+ * those that leave the screen with ^ or v. */
+static void plot_jumps(const struct coderow *rows, int n, struct gutter *g)
+{
+    struct {
+        int from, to, span;
+    } jump[MAX_CODE_ROWS];
+    int count = 0;
+    memset(g, 0, sizeof *g);
+
+    for (int i = 0; i < n; i++) {
+        const struct insn *in = &rows[i].in;
+        if (rows[i].kind != ROW_INSN || !in->is_jump || !in->has_target)
+            continue;
+        int to = -1;
+        for (int k = 0; k < n; k++)
+            if (rows[k].kind == ROW_INSN && rows[k].addr == in->target)
+                to = k;
+        if (to < 0) {
+            g->cell[i][GUTTER - 1] = in->target < rows[i].addr ? '^' : 'v';
+            continue;
+        }
+        jump[count].from = i;
+        jump[count].to = to;
+        jump[count++].span = abs(to - i);
+    }
+
+    /* short jumps get the lanes nearest the code */
+    for (int i = 1; i < count; i++)
+        for (int k = i; k > 0 && jump[k].span < jump[k - 1].span; k--) {
+            int from = jump[k].from, to = jump[k].to, span = jump[k].span;
+            jump[k] = jump[k - 1];
+            jump[k - 1].from = from;
+            jump[k - 1].to = to;
+            jump[k - 1].span = span;
+        }
+
+    for (int j = 0; j < count; j++) {
+        int from = jump[j].from, to = jump[j].to;
+        int lo = from < to ? from : to, hi = from < to ? to : from;
+        int lane = GUTTER - 2;
+        for (; lane >= 0; lane--) {
+            int clear = 1;
+            for (int r = lo; r <= hi; r++)
+                clear &= !g->cell[r][lane];
+            if (clear)
+                break;
+        }
+        if (lane < 0) {
+            g->cell[from][GUTTER - 1] = to < from ? '^' : 'v';
+            continue;
+        }
+        int strong = rows[from].addr == ui.cursor ||
+                     rows[to].addr == ui.cursor;
+        for (int r = lo; r <= hi; r++) {
+            g->cell[r][lane] = r == lo && lo != hi   ? ACS_ULCORNER
+                               : r == hi && lo != hi ? ACS_LLCORNER
+                                                     : ACS_VLINE;
+            g->strong[r][lane] = strong;
+        }
+        for (int end = 0; end < 2; end++) {
+            int r = end ? to : from;
+            for (int c = lane + 1; c < GUTTER; c++) {
+                if (c == GUTTER - 1 && end)
+                    g->cell[r][c] = '>';
+                else if (!g->cell[r][c])
+                    g->cell[r][c] = ACS_HLINE;
+                g->strong[r][c] = strong;
+            }
+        }
+    }
+}
+
+static void draw_code(int y, int x, int w, int max)
+{
+    static struct coderow rows[MAX_CODE_ROWS];
+    static struct gutter gutter;
+    if (max > MAX_CODE_ROWS)
+        max = MAX_CODE_ROWS;
+
+    scroll_code(max);
+    int has_cursor = 0;
+    int n = layout_code(ui.code_top, rows, max, &has_cursor);
+    /* headings take room, which can push the cursor off the bottom */
+    for (int i = 0; !has_cursor && i < max && ui.code_top < ui.cursor; i++) {
         struct insn in;
-        dis_one(&tg, a, &in, 1);
-        if (r < (int)(sizeof ui.code_addr / sizeof ui.code_addr[0]))
-            ui.code_addr[r] = a;
+        dis_one(&tg, ui.code_top, &in, 0);
+        ui.code_top += in.len;
+        n = layout_code(ui.code_top, rows, max, &has_cursor);
+    }
+    if (!has_cursor) {
+        ui.code_top = ui.cursor;
+        n = layout_code(ui.code_top, rows, max, &has_cursor);
+    }
+    plot_jumps(rows, n, &gutter);
+
+    for (int r = 0; r < n; r++) {
+        const struct coderow *row = &rows[r];
+        ui.code_addr[r] = row->addr;
+
+        for (int c = 0; c < GUTTER; c++) {
+            chtype ch = gutter.cell[r][c];
+            if (!ch) /* a line passing a heading */
+                continue;
+            mvaddch(y + r, x + c,
+                    ch | (gutter.strong[r][c]
+                              ? COLOR_PAIR(C_STACK) | A_BOLD
+                              : (chtype)COLOR_PAIR(C_DATA)));
+        }
+        int tx = x + GUTTER, tw = w - GUTTER;
+        if (row->kind == ROW_FUNCTION) {
+            put(y + r, tx, tw, COLOR_PAIR(C_TITLE) | A_BOLD, row->text);
+            continue;
+        }
+        if (row->kind == ROW_SOURCE) {
+            put(y + r, tx + 1, tw - 1, COLOR_PAIR(C_HEAP), row->text);
+            continue;
+        }
+
+        uint64_t a = row->addr;
         int at_rip = ui.have_regs && a == ui.regs.rip;
         int attr = at_rip ? (int)(COLOR_PAIR(C_CODE) | A_BOLD) : (int)A_NORMAL;
         if (a == ui.cursor)
             attr |= ui.focus == P_MEM ? A_REVERSE : A_UNDERLINE;
 
-        char line[512];
-        snprintf(line, sizeof line, "%c%012" PRIx64 "  %s", at_rip ? '>' : ' ',
-                 a, in.text);
-        put(y + r, x, w, attr, line);
+        char where[24], line[512];
+        struct symhit h;
+        if (w >= 70) /* wide enough for the whole address */
+            snprintf(where, sizeof where, "%012" PRIx64, a);
+        else if (sym_lookup(&tg, a, &h) == 0)
+            snprintf(where, sizeof where, "+%-5" PRIx64, h.offset);
+        else
+            snprintf(where, sizeof where, "%06" PRIx64, a & 0xffffff);
+        snprintf(line, sizeof line, "%c%s  %s", at_rip ? '>' : ' ', where,
+                 row->in.text);
+        put(y + r, tx, tw, attr, line);
+
         int used = (int)strlen(line) + 2;
-        if (in.note[0] && used < w) {
-            snprintf(line, sizeof line, "; %s", in.note);
-            /* line notes up where there is room */
-            if (used < 46 && 46 + 12 < w)
+        if (row->in.note[0] && used < tw) {
+            snprintf(line, sizeof line, "; %s", row->in.note);
+            if (used < 46 && 46 + 12 < tw) /* line notes up */
                 used = 46;
-            put(y + r, x + used, w - used, COLOR_PAIR(C_DATA), line);
+            put(y + r, tx + used, tw - used, COLOR_PAIR(C_DATA), line);
         }
-        a += in.len;
+    }
+}
+
+/* below the code: the selected instruction in detail */
+static void draw_code_detail(int y, int x, int w)
+{
+    struct insn in;
+    dis_one(&tg, ui.cursor, &in, 1);
+    char line[600];
+    size_t n = 0;
+    for (int i = 0; i < in.len && n < 64; i++)
+        n += snprintf(line + n, sizeof line - n, "%02x ", in.bytes[i]);
+    const char *file;
+    unsigned number;
+    if (sym_source(&tg, ui.cursor, &file, &number) == 0)
+        snprintf(line + n, sizeof line - n, "  %s:%u", file, number);
+    put(y, x, w, A_BOLD, line);
+    put(y + 1, x, w, A_BOLD, in.note);
+
+    char live[600] = "";
+    if (ui.have_regs && ui.cursor == ui.regs.rip) {
+        dis_live(&tg, ui.cursor, &ui.regs, live, sizeof live);
+        put(y + 2, x, w, COLOR_PAIR(C_CODE), live);
+        if ((int)strlen(live) > w)
+            put(y + 3, x, w, COLOR_PAIR(C_CODE), live + w);
+    } else {
+        put(y + 2, x, w, A_DIM, "(live register values show at rip: d)");
     }
 }
 
@@ -561,17 +775,9 @@ static void draw_mem(int y, int x, int h, int w)
                             : "(target is gone)");
             return;
         }
+        ui.mem_rows = h - 6; /* four lines of detail */
         draw_code(y + 1, x + 2, inner, ui.mem_rows);
-
-        /* the selected instruction: its bytes, and the note in full */
-        struct insn in;
-        dis_one(&tg, ui.cursor, &in, 1);
-        char line[300];
-        size_t n = 0;
-        for (int i = 0; i < in.len && n < sizeof line - 4; i++)
-            n += snprintf(line + n, sizeof line - n, "%02x ", in.bytes[i]);
-        put(y + h - 3, x + 2, inner, A_BOLD, line);
-        put(y + h - 2, x + 2, inner, A_BOLD, in.note);
+        draw_code_detail(y + h - 5, x + 2, inner);
         ui.view_len = 0;
         return;
     }
@@ -686,6 +892,8 @@ static const char *help_lines[] = {
     "T                 call stacks of all threads",
     "v, V              strings view (/ search, m region, u unique, +/-)",
     "w / n             in strings: readable text only / only new strings",
+    "x                 what refers to this string, address or function",
+    "F                 search all functions",
     "mouse             wheel scrolls, click selects (Shift-drag: copy)",
     "f                 floating-point and SIMD registers (w: format)",
     "[ / ]             previous / next mapping",
@@ -768,10 +976,10 @@ static void draw_panes(const char *msg)
         put(LINES - 1, 0, COLS - 1, A_BOLD, msg);
     else
         put(LINES - 1, 0, COLS - 1, A_DIM,
-            stop_mode ? "g goto  w view  d code  T stacks  v strings  f fpu  "
-                        "c/p/s run  P list  ?"
-                      : "g goto  w view  d code  T stacks  v strings  f fpu  "
-                        "r snap  P list  ?");
+            stop_mode ? "g goto  w view  x refs  F funcs  T stacks  v strings"
+                        "  c/p/s run  P list  ?"
+                      : "g goto  w view  x refs  F funcs  T stacks  v strings"
+                        "  r snap  P list  ? help");
 }
 
 static void draw(void)
@@ -820,7 +1028,9 @@ static void draw(void)
     }
 
     const char *msg = ui.msg[0] ? ui.msg : tg.event;
-    if (ui.strings)
+    if (ui.list)
+        listview_draw(msg);
+    else if (ui.strings)
         strview_draw(msg);
     else if (ui.stacks)
         stackview_draw(msg);
@@ -1098,6 +1308,8 @@ static void reload(void)
         strview_open(&tg, &quit_flag);
     if (ui.stacks)
         stackview_open(&tg, ui.tid);
+    if (ui.list)
+        listview_reload(&tg, &quit_flag);
 }
 
 /* Set up the view of a newly opened target, starting in the strings view. */
@@ -1105,6 +1317,7 @@ static void start_viewing(void)
 {
     sym_free(); /* cached by path and address, which processes can share */
     strview_free();
+    listview_reset();
     memset(&ui, 0, sizeof ui);
 
     ui.tid = tg.pid;
@@ -1160,6 +1373,56 @@ static void choose_process(void)
     quit_flag = 1;
 }
 
+static void show_refs(uint64_t addr, uint64_t len, const char *label)
+{
+    ui.list = 1;
+    ui.floats = ui.stacks = 0;
+    listview_refs(&tg, addr, len, label, &quit_flag);
+}
+
+/* x in the main view: what refers to whatever is selected */
+static void refs_to_selection(void)
+{
+    char label[400];
+    if (ui.focus == P_REGS) {
+        if (!ui.have_regs)
+            return;
+        uint64_t v = reg_value(&ui.regs, ui.reg_sel);
+        snprintf(label, sizeof label, "0x%" PRIx64 " (%s)", v,
+                 regtab[ui.reg_sel].name);
+        show_refs(v, 1, label);
+        return;
+    }
+    if (ui.focus == P_MAPS)
+        return;
+    uint64_t addr = ui.cursor, len = 1;
+    struct symhit h;
+    if (ui.mode == M_CODE && sym_lookup(&tg, addr, &h) == 0) {
+        addr = h.start; /* callers of the function being looked at */
+        snprintf(label, sizeof label, "%s!%s", h.module, h.name);
+    } else {
+        if (ui.mode == M_WORDS) {
+            addr &= ~(uint64_t)7;
+            len = 8;
+        }
+        char what[300];
+        describe(addr, what, sizeof what);
+        snprintf(label, sizeof label, "0x%" PRIx64 " %s", addr, what);
+    }
+    show_refs(addr, len, label);
+}
+
+/* leave the list for the code or data it pointed to; b comes back */
+static void open_from_list(uint64_t addr, enum mem_mode mode)
+{
+    ui.strings = ui.stacks = ui.floats = 0;
+    jump_as(addr, mode);
+    if (ui.nhistory)
+        ui.history[ui.nhistory - 1].from_list = 1;
+    ui.list = 0;
+    ui.focus = P_MEM;
+}
+
 static void handle_key(int c)
 {
     ui.msg[0] = '\0';
@@ -1174,9 +1437,36 @@ static void handle_key(int c)
             ui.help = 0;
         return;
     }
-    if (ui.strings) {
+    if (ui.list) {
         uint64_t addr;
-        switch (strview_key(c, &addr)) {
+        switch (listview_key(&tg, c, &addr, &quit_flag)) {
+        case LV_HANDLED:
+            return;
+        case LV_CLOSE:
+            ui.list = 0;
+            return;
+        case LV_CODE:
+            open_from_list(addr, M_CODE);
+            return;
+        case LV_DATA:
+            open_from_list(addr, M_WORDS);
+            return;
+        case LV_UNHANDLED:
+            if (c != 'r' && c != '?' && c != '!' && c != 'c' && c != 'p')
+                ui.list = 0;
+            if (c == 'v' || c == 'V') /* from a list, v is the strings view */
+                ui.strings = 0;
+            break;
+        }
+    } else if (ui.strings) {
+        uint64_t addr, len;
+        switch (strview_key(c, &addr, &len)) {
+        case SV_XREF: {
+            char label[96];
+            snprintf(label, sizeof label, "the string at 0x%" PRIx64, addr);
+            show_refs(addr, len, label);
+            return;
+        }
         case SV_HANDLED:
             return;
         case SV_CLOSE:
@@ -1224,6 +1514,12 @@ static void handle_key(int c)
     }
     switch (c) {
     case KEY_MOUSE: mouse_panes(); break;
+    case 'x': refs_to_selection(); break;
+    case 'F':
+        ui.list = 1;
+        ui.floats = ui.stacks = 0;
+        listview_functions(&tg);
+        break;
     case 'f':
         ui.stacks = 0;
         ui.floats = 1;
@@ -1427,6 +1723,7 @@ int main(int argc, char **argv)
     endwin();
     target_detach(&tg);
     strview_free();
+    listview_reset();
     sym_free();
     dis_close();
     return 0;

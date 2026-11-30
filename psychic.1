@@ -178,6 +178,19 @@ Disassemble at
 Show the
 .BR "CALL STACKS" .
 .TP
+.B x
+Show
+.B REFERENCES
+to the selected string, address, register value or function.
+.TP
+.B F
+List all functions.
+Type to filter,
+.B Enter
+to keep the filter, and
+.B Enter
+again to show a function's code.
+.TP
 .BR [ ", " ]
 Jump to the previous or next mapping.
 .TP
@@ -250,7 +263,40 @@ Symbols come from the
 and
 .B .dynsym
 sections of mapped files.
-Separate debug files are not read and C++ names are not demangled.
+Separate debug files under
+.I /usr/lib/debug/.build\-id
+are read if present.
+C++ names are demangled, without parameter lists.
+.PP
+A heading marks the start of each function.
+Source lines are shown where there is DWARF line information, with their text
+if the source file is present.
+Jumps are drawn as arrows in the margin, with
+.B ^
+or
+.B v
+for those leaving the screen.
+At
+.B rip
+the lines below the code show what the operands hold, and the first three
+arguments of a call.
+.SH REFERENCES
+.B x
+lists instructions that mention the selected item, and words holding a pointer
+to it.
+.B Enter
+shows a result and
+.B b
+returns to the list.
+.B x
+on a pointer looks for what points at, or shortly before, that pointer.
+In the code view,
+.B x
+lists callers of the current function.
+.PP
+This shows what refers to something, not what wrote it.
+Strings built at run time may have no code reference, and addresses computed in
+several steps are not found.
 .SH CALL STACKS
 .B T
 lists the call stack of every thread, innermost frame first.

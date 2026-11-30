@@ -9,7 +9,8 @@ using ptrace. x86-64 only. It never writes to the target's memory or registers.
 
 ## Build and run
 
-    sudo apt install libncurses-dev libcapstone-dev
+    sudo apt install libncurses-dev libcapstone-dev zlib1g-dev g++
+    sudo apt install libc6-dbg    # optional: names and lines inside libc
     make
     ./psychic PID
     ./psychic          # choose from a list
@@ -64,6 +65,8 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 | w | cycle hex dump / 8-byte words / disassembly |
 | d | disassemble at rip |
 | T | call stacks of all threads |
+| x | what refers to the selected string, address, register or function |
+| F | search all functions |
 | [ ] | previous / next mapping |
 | v, V | strings view |
 | f | floating-point and SIMD registers |
@@ -92,11 +95,36 @@ them and `b` returns. Opening an address in executable memory shows it as code.
 shows its code. Stacks come from the unwind tables in `.eh_frame`; frames
 marked `?` were guessed by following rbp. Inlined functions are not listed.
 
-Names come from the `.symtab` and `.dynsym` tables of the mapped files. A
-stripped library only has its exported names, so private functions appear as
-file plus offset. Separate debug files are not read and C++ names are not
-demangled. Instruction boundaries before an address with no known function are
-a best guess.
+Names come from the `.symtab` and `.dynsym` tables of the mapped files, and from
+separate debug files under `/usr/lib/debug/.build-id` when they are installed.
+C++ names are demangled, without their parameter lists. A stripped library with
+no debug file only has its exported names. Instruction boundaries before an
+address with no known function are a best guess.
+
+The code view also shows:
+
+- a heading where each function starts;
+- source file, line and text, if the binary has DWARF line information and the
+  source file is present;
+- jump arrows in the margin, with `^` or `v` for jumps that leave the screen;
+- at `rip`, what the operands currently hold, and the first three arguments of
+  a call.
+
+## References: from a string to the code that uses it
+
+`x` lists what refers to the selected item: instructions that mention it and
+words that hold a pointer to it. From the strings view, select a line and press
+`x`; Enter on a result shows that code or data, and `b` returns to the list.
+`x` on a pointer in the list goes one link further, looking for what points at
+or just before it, so a heap string can be followed to its struct, then to a
+global, then to the code using that global. In the code view, `x` lists callers
+of the current function.
+
+This shows who refers to something now, not who wrote it. A string assembled at
+run time may have no code reference, and addresses computed in several steps are
+not found.
+
+`F` lists every known function; type to filter, then Enter twice to open one.
 
 ## Floating-point and SIMD registers
 

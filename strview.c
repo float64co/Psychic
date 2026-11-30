@@ -449,6 +449,9 @@ void strview_draw(const char *message)
         sv.top = sv.sel;
     if (sv.sel >= sv.top + sv.rows)
         sv.top = sv.sel - sv.rows + 1;
+    /* never scroll past the end of a list that has lines to spare above */
+    if (sv.top + sv.rows > sv.nshown)
+        sv.top = sv.nshown > (size_t)sv.rows ? sv.nshown - sv.rows : 0;
 
     for (int r = 0; r < sv.rows && sv.top + r < sv.nshown; r++) {
         size_t i = sv.top + r;
@@ -480,7 +483,7 @@ void strview_draw(const char *message)
                 "  q quit");
     else
         line_at(LINES - 1, A_DIM,
-                "/ find  m region  w text  n new  u uniq  r refresh  v mem"
+                "/ find  m region  w text  n new  x refs  r refresh  v mem"
                 "  P list  ? q");
 }
 
@@ -577,7 +580,7 @@ static void edit_search(int c)
     apply_filters();
 }
 
-enum strview_result strview_key(int c, uint64_t *addr)
+enum strview_result strview_key(int c, uint64_t *addr, uint64_t *len)
 {
     sv.note[0] = '\0';
     if (c == KEY_RESIZE || movement(c))
@@ -631,6 +634,14 @@ enum strview_result strview_key(int c, uint64_t *addr)
             break;
         *addr = sv.s.v[sv.shown[sv.sel]].addr;
         return SV_JUMP;
+    case 'x': {
+        if (!sv.nshown)
+            break;
+        const struct found *f = &sv.s.v[sv.shown[sv.sel]];
+        *addr = f->addr;
+        *len = strlen(text_of(f)) * (f->enc == ENC_UTF16 ? 2 : 1);
+        return SV_XREF;
+    }
     case 27:
         if (sv.filter[0]) { /* first Esc clears the search */
             clear_search();
@@ -639,7 +650,7 @@ enum strview_result strview_key(int c, uint64_t *addr)
         return SV_CLOSE;
     case 'v': case 'V': case 'b':
         return SV_CLOSE;
-    case 'q': case 'c': case 'p': case 'r': case 'd': case 'T': case '?': case '!': case 'P':
+    case 'q': case 'c': case 'p': case 'r': case 'd': case 'T': case '?': case '!': case 'P': case 'F':
         return SV_UNHANDLED;
     }
     return SV_HANDLED;

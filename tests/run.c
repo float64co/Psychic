@@ -19,6 +19,7 @@
 #include "snapshot.h"
 #include "symbols.h"
 #include "unwind.h"
+#include "xref.h"
 
 static int failures, checks;
 static const char *dir;
@@ -294,6 +295,148 @@ static void test_readable(void)
         CHECK(!readable_text(no[i]), "should be noise: %s", no[i]);
 }
 
+/* the name of the function an address lies in, or "" */
+static const char *function_at(struct target *t, uint64_t addr)
+{
+    struct symhit h;
+    return sym_lookup(t, addr, &h) == 0 ? h.name : "";
+}
+
+static void test_references(void)
+{
+    puts("references");
+    struct child c = spawn("t_ref");
+    struct target t;
+    if (take(&t, c.pid) == 0) {
+        struct refs r = { 0 };
+        uint64_t lit = 0, global = 0, node = 0, use = 0;
+        CHECK(!sym_find(&t, "literal", &lit) &&
+                  !sym_find(&t, "global_ptr", &global) &&
+                  !sym_find(&t, "node", &node) &&
+                  !sym_find(&t, "use_literal", &use),
+              "symbols not found");
+
+        /* a literal is referred to by code */
+        CHECK(xref_find(&t, lit, lit + 24, &r, NULL, NULL) == 0, "search");
+        int by_use = 0;
+        for (size_t i = 0; i < r.ncode; i++)
+            by_use += !strcmp(function_at(&t, r.v[i].at), "use_literal");
+        CHECK(by_use == 1, "literal: %d of %zu refs in use_literal", by_use,
+              r.ncode);
+
+        /* a heap string by pointers: a global and a struct field */
+        uint64_t text = read_u64(&t, global);
+        CHECK(xref_find(&t, text, text + 15, &r, NULL, NULL) == 0, "search");
+        uint64_t obj = read_u64(&t, node);
+        int from_global = 0, from_field = 0;
+        for (size_t i = r.ncode; i < r.n; i++) {
+            from_global += r.v[i].at == global;
+            from_field += r.v[i].at == obj + 24;
+        }
+        CHECK(from_global == 1 && from_field == 1,
+              "heap string: global %d, field %d", from_global, from_field);
+
+        /* and the global is used by main */
+        CHECK(xref_find(&t, global, global + 8, &r, NULL, NULL) == 0, "search");
+        int by_main = 0;
+        for (size_t i = 0; i < r.ncode; i++)
+            by_main += !strcmp(function_at(&t, r.v[i].at), "main");
+        CHECK(by_main >= 1, "global not seen used by main");
+
+        /* callers */
+        CHECK(xref_find(&t, use, use + 1, &r, NULL, NULL) == 0, "search");
+        int calls = 0;
+        for (size_t i = 0; i < r.ncode; i++) {
+            struct insn in;
+            dis_one(&t, r.v[i].at, &in, 1);
+            calls += in.is_call && !strcmp(function_at(&t, r.v[i].at), "main");
+        }
+        CHECK(calls == 2, "calls to use_literal from main: %d", calls);
+
+        /* operand values for a call, given its registers */
+        for (size_t i = 0; i < r.ncode; i++) {
+            struct user_regs_struct regs = { 0 };
+            char live[600];
+            regs.rdi = lit;
+            dis_live(&t, r.v[i].at, &regs, live, sizeof live);
+            CHECK(strstr(live, "args:") && strstr(live, "zzq-literal"),
+                  "live values: %s", live);
+        }
+        xref_free(&r);
+        target_detach(&t);
+    }
+    sym_free();
+
+    /* stop mode reads the target's memory by another route */
+    char err[320];
+    if (target_attach(&t, c.pid, err, sizeof err) == 0) {
+        struct refs r = { 0 };
+        uint64_t lit = 0;
+        CHECK(!sym_find(&t, "literal", &lit), "literal");
+        CHECK(xref_find(&t, lit, lit + 24, &r, NULL, NULL) == 0 &&
+                  r.ncode == 1, "stop mode search: %zu", r.ncode);
+        xref_free(&r);
+        target_detach(&t);
+    } else {
+        CHECK(0, "attach: %s", err);
+    }
+    sym_free();
+    reap(c);
+}
+
+static void test_debug_info(void)
+{
+    puts("source lines and names");
+    /* the three common layouts of line information */
+    static const char *const builds[] = { "t_ref", "t_ref.dwarf4", "t_ref.gz" };
+    unsigned mark = 0, number = 0;
+    FILE *f = fopen("tests/t_ref.c", "r");
+    char text[256];
+    while (f && fgets(text, sizeof text, f)) {
+        number++;
+        if (strstr(text, "/* MARK */"))
+            mark = number;
+    }
+    if (f)
+        fclose(f);
+    CHECK(mark, "no marked line");
+
+    for (size_t k = 0; k < sizeof builds / sizeof builds[0]; k++) {
+        struct child c = spawn(builds[k]);
+        struct target t;
+        if (take(&t, c.pid) == 0) {
+            uint64_t use = 0;
+            CHECK(!sym_find(&t, "use_literal", &use), "use_literal");
+            struct symhit h;
+            int found = 0;
+            if (sym_lookup(&t, use, &h) == 0)
+                for (uint64_t a = use; a < use + h.size;) {
+                    const char *file;
+                    unsigned line;
+                    if (!sym_source(&t, a, &file, &line) && line == mark &&
+                        strstr(file, "t_ref.c")) {
+                        char source[200] = "";
+                        sym_source_text(&t, file, line, source,
+                                        sizeof source);
+                        found |= !!strstr(source, "sink = literal");
+                    }
+                    struct insn in;
+                    dis_one(&t, a, &in, 0);
+                    a += in.len;
+                }
+            CHECK(found, "%s: marked line or its text not found", builds[k]);
+
+            uint64_t hello = 0;
+            CHECK(!sym_find(&t, "zzq::Widget::hello", &hello) &&
+                      !strcmp(function_at(&t, hello), "zzq::Widget::hello"),
+                  "demangled name: %s", function_at(&t, hello));
+            target_detach(&t);
+        }
+        sym_free();
+        reap(c);
+    }
+}
+
 /* the names in want appear in the thread's stack, in this order */
 static int stack_has(struct target *t, pid_t tid, const char *const *want)
 {
@@ -444,6 +587,8 @@ int main(int argc, char **argv)
     test_new_strings();
     test_readable();
     test_stacks();
+    test_references();
+    test_debug_info();
     test_disassembly();
     test_tampered_elf();
 
