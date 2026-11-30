@@ -5,38 +5,41 @@ PREFIX  ?= /usr
 BINDIR  ?= $(PREFIX)/bin
 MANDIR  ?= $(PREFIX)/share/man
 
-psychic: main.o target.o picker.o scan.o strview.o snapshot.o fpregs.o fpview.o \
-         symbols.o disasm.o unwind.o stackview.o readable.o lines.o xref.o listview.o \
-         cfg.o callgraph.o graphview.o
+psychic: src/main.o src/target.o src/picker.o src/scan.o src/strview.o \
+         src/snapshot.o src/fpregs.o src/fpview.o src/symbols.o src/disasm.o \
+         src/unwind.o src/stackview.o src/readable.o src/lines.o src/xref.o \
+         src/listview.o src/cfg.o src/callgraph.o src/graphview.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-main.o target.o picker.o scan.o strview.o snapshot.o: target.h
-main.o target.o scan.o snapshot.o: snapshot.h
-main.o picker.o strview.o fpview.o: ui.h
-main.o target.o picker.o scan.o strview.o snapshot.o fpview.o fpregs.o: fpregs.h
-main.o fpview.o: fpview.h
-fpview.o: target.h
-main.o symbols.o disasm.o unwind.o stackview.o: target.h fpregs.h
-main.o symbols.o disasm.o unwind.o stackview.o: symbols.h
-symbols.o lines.o: lines.h
-main.o disasm.o: disasm.h
-unwind.o stackview.o: unwind.h
-main.o stackview.o: stackview.h
-stackview.o: ui.h
-scan.o strview.o: scan.h
-readable.o strview.o: readable.h
-main.o strview.o: strview.h
-xref.o listview.o: target.h fpregs.h disasm.h symbols.h xref.h
-xref.o: snapshot.h
-listview.o: ui.h
-main.o listview.o: listview.h
-cfg.o callgraph.o graphview.o: target.h fpregs.h
-cfg.o callgraph.o: disasm.h symbols.h
-cfg.o graphview.o: cfg.h
-callgraph.o graphview.o: callgraph.h xref.h
-callgraph.o: unwind.h
-graphview.o: ui.h symbols.h
-main.o graphview.o: graphview.h
+src/main.o src/target.o src/picker.o src/scan.o src/strview.o \
+src/snapshot.o: src/target.h
+src/main.o src/target.o src/scan.o src/snapshot.o: src/snapshot.h
+src/main.o src/picker.o src/strview.o src/fpview.o: src/ui.h
+src/main.o src/target.o src/picker.o src/scan.o src/strview.o \
+src/snapshot.o src/fpview.o src/fpregs.o: src/fpregs.h
+src/main.o src/fpview.o: src/fpview.h
+src/fpview.o: src/target.h
+src/main.o src/symbols.o src/disasm.o src/unwind.o src/stackview.o: src/target.h src/fpregs.h
+src/main.o src/symbols.o src/disasm.o src/unwind.o src/stackview.o: src/symbols.h
+src/symbols.o src/lines.o: src/lines.h
+src/main.o src/disasm.o: src/disasm.h
+src/unwind.o src/stackview.o: src/unwind.h
+src/main.o src/stackview.o: src/stackview.h
+src/stackview.o: src/ui.h
+src/scan.o src/strview.o: src/scan.h
+src/readable.o src/strview.o: src/readable.h
+src/main.o src/strview.o: src/strview.h
+src/xref.o src/listview.o: src/target.h src/fpregs.h src/disasm.h src/symbols.h src/xref.h
+src/xref.o: src/snapshot.h
+src/listview.o: src/ui.h
+src/main.o src/listview.o: src/listview.h
+src/cfg.o src/callgraph.o src/graphview.o: src/target.h src/fpregs.h
+src/cfg.o src/callgraph.o: src/disasm.h src/symbols.h
+src/cfg.o src/graphview.o: src/cfg.h
+src/callgraph.o src/graphview.o: src/callgraph.h src/xref.h
+src/callgraph.o: src/unwind.h
+src/graphview.o: src/ui.h src/symbols.h
+src/main.o src/graphview.o: src/graphview.h
 
 install: psychic psychic.1
 	install -Dm755 psychic $(DESTDIR)$(BINDIR)/psychic
@@ -45,9 +48,10 @@ install: psychic psychic.1
 # Tests. The library tests are built apart from the program, with sanitizers
 # (make test SANITIZE= turns those off).
 SANITIZE   ?= -fsanitize=address,undefined -fno-sanitize-recover=all
-TEST_FLAGS  = -O1 -g -Wall -Wextra -I.
-CORE        = target.c snapshot.c symbols.c disasm.c unwind.c scan.c fpregs.c \
-              readable.c lines.c xref.c cfg.c callgraph.c
+TEST_FLAGS  = -O1 -g -Wall -Wextra -Isrc
+CORE        = src/target.c src/snapshot.c src/symbols.c src/disasm.c src/unwind.c \
+              src/scan.c src/fpregs.c \
+              src/readable.c src/lines.c src/xref.c src/cfg.c src/callgraph.c
 T           = tests/build
 TARGETS     = $T/t_state $T/t_spin $T/t_elf $T/t_elf.text $T/t_elf.dynsym \
               $T/t_elf.moved $T/t_ref $T/t_ref.dwarf4 $T/t_ref.gz $T/t_eof $T/t_graph
@@ -57,12 +61,12 @@ test: $T/run $T/unit_unwind $(TARGETS) psychic
 	$T/run $T
 	tests/ui.sh ./psychic $T/t_state
 
-$T/run: tests/run.c $(CORE) $(wildcard *.h) | $T
+$T/run: tests/run.c $(CORE) $(wildcard src/*.h) | $T
 	$(CC) $(TEST_FLAGS) $(SANITIZE) -o $@ tests/run.c $(CORE) -lcapstone -lz -lstdc++
 
-$T/unit_unwind: tests/unit_unwind.c $(CORE) $(wildcard *.h) | $T
+$T/unit_unwind: tests/unit_unwind.c $(CORE) $(wildcard src/*.h) | $T
 	$(CC) $(TEST_FLAGS) $(SANITIZE) -o $@ tests/unit_unwind.c \
-	    $(filter-out unwind.c,$(CORE)) -lcapstone -lz -lstdc++
+	    $(filter-out src/unwind.c,$(CORE)) -lcapstone -lz -lstdc++
 
 $T/t_graph: tests/t_graph.c | $T
 	$(CC) -O1 -fno-inline -o $@ $<
@@ -91,7 +95,7 @@ $T:
 	mkdir -p $@
 
 clean:
-	rm -f psychic *.o
+	rm -f psychic src/*.o
 	rm -rf $T
 
 .PHONY: install clean test

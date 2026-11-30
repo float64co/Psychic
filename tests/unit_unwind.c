@@ -1,6 +1,6 @@
 /* Hostile call frame instructions must not cause undefined behaviour. This
  * includes unwind.c to reach its internals; the sanitizer does the checking. */
-#include "../unwind.c"
+#include "../src/unwind.c"
 
 #include <stdio.h>
 
