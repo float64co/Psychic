@@ -6,7 +6,8 @@ BINDIR  ?= $(PREFIX)/bin
 MANDIR  ?= $(PREFIX)/share/man
 
 psychic: main.o target.o picker.o scan.o strview.o snapshot.o fpregs.o fpview.o \
-         symbols.o disasm.o unwind.o stackview.o readable.o lines.o xref.o listview.o
+         symbols.o disasm.o unwind.o stackview.o readable.o lines.o xref.o listview.o \
+         cfg.o callgraph.o graphview.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 main.o target.o picker.o scan.o strview.o snapshot.o: target.h
@@ -29,6 +30,13 @@ xref.o listview.o: target.h fpregs.h disasm.h symbols.h xref.h
 xref.o: snapshot.h
 listview.o: ui.h
 main.o listview.o: listview.h
+cfg.o callgraph.o graphview.o: target.h fpregs.h
+cfg.o callgraph.o: disasm.h symbols.h
+cfg.o graphview.o: cfg.h
+callgraph.o graphview.o: callgraph.h xref.h
+callgraph.o: unwind.h
+graphview.o: ui.h symbols.h
+main.o graphview.o: graphview.h
 
 install: psychic psychic.1
 	install -Dm755 psychic $(DESTDIR)$(BINDIR)/psychic
@@ -39,10 +47,10 @@ install: psychic psychic.1
 SANITIZE   ?= -fsanitize=address,undefined -fno-sanitize-recover=all
 TEST_FLAGS  = -O1 -g -Wall -Wextra -I.
 CORE        = target.c snapshot.c symbols.c disasm.c unwind.c scan.c fpregs.c \
-              readable.c lines.c xref.c
+              readable.c lines.c xref.c cfg.c callgraph.c
 T           = tests/build
 TARGETS     = $T/t_state $T/t_spin $T/t_elf $T/t_elf.text $T/t_elf.dynsym \
-              $T/t_elf.moved $T/t_ref $T/t_ref.dwarf4 $T/t_ref.gz $T/t_eof
+              $T/t_elf.moved $T/t_ref $T/t_ref.dwarf4 $T/t_ref.gz $T/t_eof $T/t_graph
 
 test: $T/run $T/unit_unwind $(TARGETS) psychic
 	$T/unit_unwind
@@ -55,6 +63,9 @@ $T/run: tests/run.c $(CORE) $(wildcard *.h) | $T
 $T/unit_unwind: tests/unit_unwind.c $(CORE) $(wildcard *.h) | $T
 	$(CC) $(TEST_FLAGS) $(SANITIZE) -o $@ tests/unit_unwind.c \
 	    $(filter-out unwind.c,$(CORE)) -lcapstone -lz -lstdc++
+
+$T/t_graph: tests/t_graph.c | $T
+	$(CC) -O1 -fno-inline -o $@ $<
 
 $T/t_eof: tests/t_eof.c | $T
 	$(CC) -O1 -o $@ $<

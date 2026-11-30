@@ -17,6 +17,8 @@
 #include <elf.h>
 #include <unistd.h>
 
+#include "callgraph.h"
+#include "cfg.h"
 #include "disasm.h"
 #include "lines.h"
 #include "readable.h"
@@ -448,6 +450,148 @@ static void test_debug_info(void)
     }
 }
 
+/* boxes must lie inside the drawing and not overlap one another */
+static int layout_faults(const struct cfg *g)
+{
+    int faults = 0;
+    for (int i = 0; i < g->n; i++) {
+        const struct block *a = &g->b[i];
+        faults += a->x < 0 || a->y < 0 || a->x + a->w > g->width ||
+                  a->y + a->h > g->height;
+        for (int k = i + 1; k < g->n; k++) {
+            const struct block *b = &g->b[k];
+            faults += a->x < b->x + b->w && b->x < a->x + a->w &&
+                      a->y < b->y + b->h && b->y < a->y + a->h;
+        }
+        /* every edge has an arrow into the top of its destination */
+        for (int e = 0; e < a->nsucc; e++) {
+            const struct block *to = &g->b[a->succ[e]];
+            int x = to->x + to->w / 2, y = to->y - 1;
+            faults += y < 0 || g->cells[(size_t)y * g->width + x].ch != 'v';
+        }
+    }
+    return faults;
+}
+
+static void test_control_flow(void)
+{
+    puts("control flow graph");
+    struct child c = spawn("t_graph");
+    struct target t;
+    if (take(&t, c.pid) == 0) {
+        struct cfg g = { 0 };
+        char err[96];
+        uint64_t a = 0;
+        CHECK(!sym_find(&t, "zzq_flow", &a), "zzq_flow");
+        CHECK(!cfg_build(&t, a + 3, &g, err, sizeof err), "build: %s", err);
+        CHECK(g.n == 5 && g.start == a, "%d blocks", g.n);
+        if (g.n == 5) {
+            CHECK(g.b[0].nsucc == 2 && g.b[0].succ[0] == 1 &&
+                      g.b[0].kind[0] == E_FALSE && g.b[0].succ[1] == 2 &&
+                      g.b[0].kind[1] == E_TRUE, "the branch");
+            CHECK(g.b[1].nsucc == 1 && g.b[1].succ[0] == 3 &&
+                      g.b[1].kind[0] == E_JUMP, "the jump");
+            CHECK(g.b[2].nsucc == 1 && g.b[2].succ[0] == 3 &&
+                      g.b[2].kind[0] == E_FALL, "falling through");
+            CHECK(g.b[3].nsucc == 2 && g.b[3].succ[1] == 3, "the loop");
+            CHECK(g.b[4].returns && !g.b[4].nsucc, "the return");
+            CHECK(!cfg_layout(&t, &g), "layout");
+            CHECK(g.b[3].back[1] && !g.b[3].back[0], "loop edge not marked");
+            CHECK(g.b[0].layer == 0 && g.b[1].layer == 1 &&
+                      g.b[2].layer == 1 && g.b[3].layer == 2 &&
+                      g.b[4].layer == 3, "layers");
+            CHECK(g.cells && !layout_faults(&g), "%d layout faults",
+                  layout_faults(&g));
+            CHECK(cfg_block_at(&g, g.b[3].start + 1) == 3, "block_at");
+            /* every line of a box leads back to its own instruction */
+            int wrong = 0;
+            for (int i = 0; i < g.n; i++) {
+                const struct block *b = &g.b[i];
+                wrong += b->nlines != b->ninsn || b->line_addr[0] != b->start;
+                for (int k = 0; k < b->nlines; k++)
+                    wrong += cfg_line_of(b, b->line_addr[k]) != k;
+                wrong += cfg_line_of(b, b->end) != -1;
+            }
+            CHECK(!wrong, "%d box lines map wrongly", wrong);
+        }
+        CHECK(!sym_find(&t, "zzq_indirect", &a), "zzq_indirect");
+        CHECK(!cfg_build(&t, a, &g, err, sizeof err), "build: %s", err);
+        CHECK(g.n == 2 && g.b[0].unknown && !g.b[0].nsucc,
+              "indirect jump: %d blocks", g.n);
+
+        /* real code, with whatever shapes it has */
+        static const char *const names[] = { "vfprintf", "malloc", "free",
+                                             "memcpy", "strlen", "fflush",
+                                             "_IO_do_write", "__libc_start_main" };
+        int built = 0;
+        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+            if (sym_find(&t, names[i], &a) ||
+                cfg_build(&t, a, &g, err, sizeof err) || cfg_layout(&t, &g))
+                continue;
+            built++;
+            CHECK(!layout_faults(&g), "%s: %d layout faults", names[i],
+                  layout_faults(&g));
+        }
+        CHECK(built >= 3, "only %d library functions graphed", built);
+        cfg_free(&g);
+        target_detach(&t);
+    }
+    sym_free();
+    reap(c);
+}
+
+static int has_call(const struct calls *calls, const char *name)
+{
+    int n = 0;
+    for (size_t i = 0; i < calls->n; i++)
+        n += !strcmp(calls->v[i].name, name);
+    return n;
+}
+
+static void test_call_graph(void)
+{
+    puts("call graph");
+    struct child c = spawn("t_graph");
+    struct target t;
+    if (take(&t, c.pid) == 0) {
+        struct calls calls = { 0 };
+        uint64_t top = 0, middle = 0, leaf = 0, other = 0, puts_at = 0;
+        CHECK(!sym_find(&t, "top", &top) && !sym_find(&t, "middle", &middle) &&
+                  !sym_find(&t, "leaf", &leaf) &&
+                  !sym_find(&t, "other", &other), "symbols");
+
+        cg_callees(&t, top, &calls);
+        CHECK(has_call(&calls, "zzq_flow") && has_call(&calls, "other") &&
+                  has_call(&calls, "middle") && has_call(&calls, "leaf") &&
+                  has_call(&calls, "puts@plt"), "callees of top");
+        CHECK(calls.indirect == 1, "indirect calls: %d", calls.indirect);
+        /* an import leads on to the library function itself */
+        for (size_t i = 0; i < calls.n; i++)
+            if (!strcmp(calls.v[i].name, "puts@plt"))
+                puts_at = calls.v[i].func;
+        struct symhit h;
+        CHECK(puts_at && !sym_lookup(&t, puts_at, &h) &&
+                  strstr(h.module, "libc"), "puts@plt not followed");
+
+        cg_callers(&t, leaf, &calls, NULL, NULL);
+        CHECK(calls.n == 2 && has_call(&calls, "middle") &&
+                  has_call(&calls, "top"), "callers of leaf: %zu", calls.n);
+        /* callers in another module, found through the import stub */
+        cg_callers(&t, puts_at, &calls, NULL, NULL);
+        CHECK(has_call(&calls, "top"), "callers of puts miss top");
+
+        cg_live_update(&t, c.pid);
+        CHECK(cg_live_level(leaf) == 2 && cg_live_level(middle) == 2 &&
+                  cg_live_level(top) == 2, "live stack");
+        CHECK(!cg_live_level(other), "other is not on the stack");
+        cg_live_reset();
+        cg_free(&calls);
+        target_detach(&t);
+    }
+    sym_free();
+    reap(c);
+}
+
 static int interrupt_now(void)
 {
     return 1;
@@ -759,6 +903,8 @@ int main(int argc, char **argv)
     test_unreadable_memory();
     test_hostile_lines();
     test_source_files();
+    test_control_flow();
+    test_call_graph();
 
     dis_close();
     printf("%d checks, %d failed\n", checks, failures);

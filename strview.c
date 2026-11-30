@@ -651,6 +651,7 @@ enum strview_result strview_key(int c, uint64_t *addr, uint64_t *len)
     case 'v': case 'V': case 'b':
         return SV_CLOSE;
     case 'q': case 'c': case 'p': case 'r': case 'd': case 'T': case '?': case '!': case 'P': case 'F':
+    case 'G': case 'C':
         return SV_UNHANDLED;
     }
     return SV_HANDLED;

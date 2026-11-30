@@ -203,7 +203,7 @@ int fpview_key(int c)
     case KEY_END: fv.top = MAX_ROWS; break; /* clamped when drawn */
     case 'w': fv.format = (fv.format + 1) % F_COUNT; break;
     case 'f': case 'b': case 27: return 1;
-    case 'v': case 'V': case 'd': case 'T': case '!': case 'P': case 'F': case 'q': case 'c': case 'p': case 's': case 't': case 'r': case '?':
+    case 'v': case 'V': case 'd': case 'T': case '!': case 'P': case 'F': case 'G': case 'C': case 'q': case 'c': case 'p': case 's': case 't': case 'r': case '?':
         return -1;
     }
     if (fv.top < 0)

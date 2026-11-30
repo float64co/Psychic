@@ -68,6 +68,7 @@ With `-s`, psychic stays attached and the target stays stopped until you press
 | T | call stacks of all threads |
 | x | what refers to the selected string, address, register or function |
 | F | search all functions |
+| G / C | control-flow graph / call graph |
 | [ ] | previous / next mapping |
 | v, V | strings view |
 | f | floating-point and SIMD registers |
@@ -110,6 +111,35 @@ The code view also shows:
 - jump arrows in the margin, with `^` or `v` for jumps that leave the screen;
 - at `rip`, what the operands currently hold, and the first three arguments of
   a call.
+
+## Graphs
+
+`G` draws the control-flow graph of the function at the cursor and `C` its call
+graph. From 140 columns they sit beside the disassembly; on narrower terminals
+they take the whole screen. `Tab` moves between panes, the same key or Esc
+closes, and `b` goes back.
+
+**Control flow (`G`).** One box per basic block. Green lines are taken
+branches, red lines the other way, cyan plain jumps or fall-through, and yellow
+lines up the left close loops. `> here` marks where the selected thread is, or
+will return to, and `o thread here` another thread. The selected block is the
+cursor: arrows move between blocks and the code follows, and the reverse.
+PgUp/PgDn and `<` `>` scroll, and Enter goes to the code. Clicking an
+instruction in a box selects it and shows it in the code beside the graph;
+clicking a box's border selects the block's first instruction. Drag the
+background to move the drawing; it cannot be dragged away out of the pane.
+
+**Call graph (`C`).** Trees of what this function calls and what calls it.
+Right opens a node, Left closes it, Enter shows the code (for a caller, the
+call itself). `>` marks functions on the selected thread's stack and `o` on
+others.
+
+Limits: these show what the code could do, not what it did. Jumps and calls
+through pointers, including many `switch` statements and C++ virtual methods,
+have destinations that cannot be known; they are labelled, not guessed. So a
+function called only through a pointer, such as `main`, shows no direct caller.
+A graph needs a function symbol with a size, and very large functions are
+refused.
 
 ## References: from a string to the code that uses it
 

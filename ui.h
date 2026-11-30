@@ -18,10 +18,13 @@ struct mouse {
     int y, x;
     int wheel; /* -1 up, 1 down, 0 neither */
     int click; /* left button pressed */
+    int drag;  /* moved with the button held */
+    int release;
 };
 
 /* Call once after getch() returns KEY_MOUSE. Returns 0 for a wheel step or a
- * left click. */
+ * left click, 1 for a drag or release (of interest only to what can be
+ * dragged), and -1 for anything else. */
 int  mouse_read(struct mouse *m);
 
 /* Scrolls a list of count items showing rows at a time, keeping the selection

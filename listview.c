@@ -444,6 +444,7 @@ enum list_result listview_key(struct target *t, int c, uint64_t *addr,
         return LV_CLOSE;
     case 'q': case 'c': case 'p': case 's': case 'r': case 'd': case 'T':
     case 'v': case 'V': case 'f': case 'F': case '?': case '!': case 'P':
+    case 'G': case 'C':
         return LV_UNHANDLED;
     }
     return LV_HANDLED;

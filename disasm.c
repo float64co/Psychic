@@ -175,6 +175,8 @@ void dis_one(struct target *t, uint64_t addr, struct insn *out, int annotate)
     /* copy what is needed: name_of() reuses the decoder */
     out->is_jump = cs_insn_group(handle, ci, CS_GRP_JUMP);
     out->is_call = cs_insn_group(handle, ci, CS_GRP_CALL);
+    out->is_ret = cs_insn_group(handle, ci, CS_GRP_RET) ||
+                  cs_insn_group(handle, ci, CS_GRP_IRET);
     int branch = out->is_jump || out->is_call;
     cs_x86 x = ci->detail->x86;
 

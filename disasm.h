@@ -14,7 +14,7 @@ struct insn {
     uint64_t target;
     int has_ref;       /* a data address the instruction mentions */
     uint64_t ref;
-    int is_jump, is_call;
+    int is_jump, is_call, is_ret;
 };
 
 /* With annotate zero only addr, len, bytes and text are filled in. */

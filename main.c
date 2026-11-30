@@ -4,6 +4,7 @@
 #include "stackview.h"
 #include "symbols.h"
 #include "fpview.h"
+#include "graphview.h"
 #include "listview.h"
 #include "snapshot.h"
 #include "strview.h"
@@ -42,10 +43,12 @@ static const struct { const char *name; size_t off; } regtab[] = {
 #define REGW 30          /* register pane width */
 #define MIN_COLS 80
 #define MIN_LINES 18
+#define SPLIT_COLS 140   /* wide enough to show a graph beside the code */
 #define MAX_VIEW 4096    /* most bytes the memory pane can show */
 #define HISTORY 128
 
-enum pane { P_REGS, P_MEM, P_MAPS, P_COUNT };
+enum pane { P_REGS, P_MEM, P_GRAPH, P_MAPS, P_COUNT };
+enum graph_kind { G_NONE, G_FLOW, G_CALLS };
 enum mem_mode { M_HEX, M_WORDS, M_CODE, M_COUNT };
 
 static struct target tg;
@@ -87,6 +90,8 @@ static struct {
     int reg_rows, maps_y;
     uint64_t code_addr[512];        /* instruction on each code row */
     int ncode_rows;
+    enum graph_kind graph;          /* shown beside the code, or instead */
+    int graph_x;                    /* its left column, from the last draw */
     int list;                       /* showing references or functions */
     int help;
     char tamper[2048];              /* one line per module that lies */
@@ -157,6 +162,7 @@ static void refresh_state(void)
     }
     ui.have_regs = target_getregs(&tg, ui.tid, &ui.regs) == 0;
     ui.have_fp = target_getfpregs(&tg, ui.tid, &ui.fp) == 0;
+    graph_invalidate();
     if (tg.nthreads) {
         target_load_maps(&tg);
         sym_maps_changed();
@@ -701,8 +707,11 @@ static void draw_code(int y, int x, int w, int max)
         uint64_t a = row->addr;
         int at_rip = ui.have_regs && a == ui.regs.rip;
         int attr = at_rip ? (int)(COLOR_PAIR(C_CODE) | A_BOLD) : (int)A_NORMAL;
+        /* the cursor stays bright while the graph is steering it */
         if (a == ui.cursor)
-            attr |= ui.focus == P_MEM ? A_REVERSE : A_UNDERLINE;
+            attr |= ui.focus == P_MEM ||
+                            (ui.focus == P_GRAPH && ui.graph == G_FLOW)
+                        ? A_REVERSE : A_UNDERLINE;
 
         char where[24], line[512];
         struct symhit h;
@@ -900,6 +909,7 @@ static const char *help_lines[] = {
     "w / n             in strings: readable text only / only new strings",
     "x                 what refers to this string, address or function",
     "F                 search all functions",
+    "G / C             control-flow graph / call graph of this function",
     "mouse             wheel scrolls, click selects (Shift-drag: copy)",
     "f                 floating-point and SIMD registers (w: format)",
     "[ / ]             previous / next mapping",
@@ -957,14 +967,51 @@ static void draw_alert(void)
     put(at + 5, x + 2, w - 4, A_DIM, "Any key closes. ! shows this again.");
 }
 
+static int split_graph(void)
+{
+    return ui.graph != G_NONE && COLS >= SPLIT_COLS;
+}
+
+static void draw_graph(int y, int x, int h, int w)
+{
+    int focused = ui.focus == P_GRAPH;
+    if (ui.graph == G_FLOW)
+        flow_draw(&tg, y, x, h, w, ui.cursor, ui.tid, focused);
+    else
+        calls_draw(&tg, y, x, h, w, ui.cursor, ui.tid, focused);
+}
+
+static const char *graph_hint(void)
+{
+    return ui.graph == G_FLOW
+               ? "arrows block  Enter code  drag, PgUp/Dn, < > move  b back  G close"
+               : "right/left open/close  Enter show code  b back  C close";
+}
+
 static void draw_panes(const char *msg)
 {
     int body = LINES - 3;
     int maps_h = body / 4 < 5 ? 5 : body / 4;
     int top_h = body - maps_h;
     ui.maps_y = 2 + top_h;
+    if (ui.graph != G_NONE && !split_graph()) { /* the graph alone */
+        ui.focus = P_GRAPH;
+        draw_graph(2, 0, body, COLS);
+        put(LINES - 1, 0, COLS - 1, msg[0] ? A_BOLD : A_DIM,
+            msg[0] ? msg : graph_hint());
+        return;
+    }
+    if (ui.graph == G_NONE && ui.focus == P_GRAPH)
+        ui.focus = P_MEM;
+
+    int mem_w = COLS - REGW;
+    if (split_graph())
+        mem_w = mem_w * 45 / 100 < 58 ? 58 : mem_w * 45 / 100;
+    ui.graph_x = REGW + mem_w;
     draw_regs(2, top_h);
-    draw_mem(2, REGW, top_h, COLS - REGW);
+    draw_mem(2, REGW, top_h, mem_w);
+    if (split_graph())
+        draw_graph(2, ui.graph_x, top_h, COLS - ui.graph_x);
     draw_maps(2 + top_h, maps_h, COLS);
 
     char hint[400];
@@ -980,12 +1027,14 @@ static void draw_panes(const char *msg)
 
     if (msg[0])
         put(LINES - 1, 0, COLS - 1, A_BOLD, msg);
+    else if (ui.focus == P_GRAPH)
+        put(LINES - 1, 0, COLS - 1, A_DIM, graph_hint());
     else
         put(LINES - 1, 0, COLS - 1, A_DIM,
-            stop_mode ? "g goto  w view  x refs  F funcs  T stacks  v strings"
-                        "  c/p/s run  P list  ?"
-                      : "g goto  w view  x refs  F funcs  T stacks  v strings"
-                        "  r snap  P list  ? help");
+            stop_mode ? "g goto  w view  x refs  G flow  C calls  T stacks  "
+                        "v strings  c/p/s  ?"
+                      : "g goto  w view  x refs  G flow  C calls  T stacks  "
+                        "v strings  ? help");
 }
 
 static void draw(void)
@@ -1097,6 +1146,8 @@ static void prompt_goto(void)
 
 static void move_by(long delta) /* delta in rows */
 {
+    if (ui.focus == P_GRAPH)
+        return;
     if (ui.focus == P_MEM && ui.mode == M_CODE) {
         if (delta < 0) {
             uint64_t to = dis_back(&tg, ui.cursor, (int)-delta);
@@ -1130,16 +1181,20 @@ int mouse_read(struct mouse *m)
     MEVENT e;
     if (getmouse(&e) != OK)
         return -1;
-    *m = (struct mouse){ e.y, e.x, 0, 0 };
+    *m = (struct mouse){ .y = e.y, .x = e.x };
     if (e.bstate & BUTTON4_PRESSED)
         m->wheel = -1;
     else if (e.bstate & BUTTON5_PRESSED)
         m->wheel = 1;
     else if (e.bstate & BUTTON1_PRESSED)
         m->click = 1;
+    else if (e.bstate & BUTTON1_RELEASED)
+        m->release = 1;
+    else if (e.bstate & REPORT_MOUSE_POSITION)
+        m->drag = 1;
     else
         return -1;
-    return 0;
+    return m->drag || m->release;
 }
 
 /* Moves the memory pane's contents and cursor together. */
@@ -1193,8 +1248,34 @@ static void click_memory(int row, int x)
 static void mouse_panes(void)
 {
     struct mouse m;
-    if (mouse_read(&m) != 0 || m.y < 2 || m.y >= LINES - 1)
+    int rc = mouse_read(&m);
+    if (rc < 0)
         return;
+    /* a drag of the flow graph carries on wherever the pointer goes */
+    if (ui.graph == G_FLOW && flow_dragging()) {
+        int left = split_graph() ? ui.graph_x : 0;
+        if (m.release)
+            flow_release();
+        else if (m.drag)
+            flow_drag(m.y - 3, m.x - left - 1);
+        if (m.release || m.drag)
+            return;
+        flow_release(); /* the release was lost */
+    }
+    if (rc != 0 || m.y < 2 || m.y >= LINES - 1)
+        return;
+    if (ui.graph != G_NONE &&
+        (!split_graph() || (m.y < ui.maps_y && m.x >= ui.graph_x))) {
+        int row = m.y - 3, col = m.x - (split_graph() ? ui.graph_x : 0) - 1;
+        ui.focus = P_GRAPH;
+        if (ui.graph == G_FLOW) {
+            /* a picked instruction is shown in the code beside the graph */
+            if (flow_mouse(row, col, m.wheel, &ui.cursor))
+                ui.mode = M_CODE;
+        } else
+            calls_mouse(row, m.wheel);
+        return;
+    }
     enum pane pane = m.y >= ui.maps_y ? P_MAPS : m.x < REGW ? P_REGS : P_MEM;
     /* rows inside the box, counting from zero */
     int row = m.y - (pane == P_MAPS ? ui.maps_y : 2) - 1;
@@ -1465,7 +1546,7 @@ static void refs_to_selection(void)
     }
     if (ui.focus == P_MAPS)
         return;
-    uint64_t addr = ui.cursor, len = 1;
+    uint64_t addr = ui.cursor, len = 1; /* the graph shows the cursor too */
     struct symhit h;
     if (ui.mode == M_CODE && sym_lookup(&tg, addr, &h) == 0) {
         addr = h.start; /* callers of the function being looked at */
@@ -1491,6 +1572,51 @@ static void open_from_list(uint64_t addr, enum mem_mode mode)
         ui.history[ui.nhistory - 1].from_list = 1;
     ui.list = 0;
     ui.focus = P_MEM;
+}
+
+/* G and C: turn a graph on, or off again */
+static void toggle_graph(enum graph_kind kind)
+{
+    ui.floats = ui.stacks = ui.strings = ui.list = 0;
+    if (ui.graph == kind) {
+        ui.graph = G_NONE;
+        ui.focus = P_MEM;
+        return;
+    }
+    ui.graph = kind;
+    ui.focus = P_GRAPH;
+    /* graphs are of code: if that is not what is shown, go to rip */
+    if (!executable(ui.cursor) && ui.have_regs)
+        jump_as(ui.regs.rip, M_CODE);
+    else if (ui.mode != M_CODE && executable(ui.cursor))
+        jump_as(ui.cursor, M_CODE);
+}
+
+/* Keys for the graph when it has the focus. Returns 1 if used. */
+static int graph_key(int c)
+{
+    uint64_t addr = ui.cursor;
+    enum graph_result rc = ui.graph == G_FLOW
+                               ? flow_key(c, &addr)
+                               : calls_key(&tg, c, &addr, &quit_flag);
+    if (rc == GV_UNHANDLED) {
+        if (c != 27)
+            return 0;
+        toggle_graph(ui.graph);
+        return 1;
+    }
+    if (rc == GV_HANDLED) {
+        if (ui.graph == G_FLOW)
+            ui.cursor = addr; /* the flow selection is the cursor */
+        return 1;
+    }
+    if (ui.graph == G_CALLS)
+        jump_as(addr, M_CODE);
+    if (!split_graph())
+        ui.graph = G_NONE;
+    if (ui.graph == G_NONE || ui.graph == G_FLOW)
+        ui.focus = P_MEM;
+    return 1;
 }
 
 static void handle_key(int c)
@@ -1576,6 +1702,9 @@ static void handle_key(int c)
             return;
         }
     }
+    if (ui.graph != G_NONE && ui.focus == P_GRAPH && !ui.floats &&
+        !ui.stacks && !ui.strings && !ui.list && graph_key(c))
+        return;
     if (tg.copy && (c == 'c' || c == 'p' || c == 's')) {
         snprintf(ui.msg, sizeof ui.msg,
                  "snapshot: r takes a new one; run with -s to control the "
@@ -1584,6 +1713,8 @@ static void handle_key(int c)
     }
     switch (c) {
     case KEY_MOUSE: mouse_panes(); break;
+    case 'G': toggle_graph(G_FLOW); break;
+    case 'C': toggle_graph(G_CALLS); break;
     case 'x': refs_to_selection(); break;
     case 'F':
         ui.list = 1;
@@ -1609,8 +1740,14 @@ static void handle_key(int c)
             snprintf(ui.msg, sizeof ui.msg,
                      "no tampered ELF headers detected");
         break;
-    case '\t': ui.focus = (ui.focus + 1) % P_COUNT; break;
-    case KEY_BTAB: ui.focus = (ui.focus + P_COUNT - 1) % P_COUNT; break;
+    case '\t':
+    case KEY_BTAB: {
+        int step = c == '\t' ? 1 : P_COUNT - 1;
+        do
+            ui.focus = (ui.focus + step) % P_COUNT;
+        while (ui.focus == P_GRAPH && ui.graph == G_NONE);
+        break;
+    }
     case KEY_UP: case 'k': move_by(-1); break;
     case KEY_DOWN: case 'j': move_by(1); break;
     case KEY_PPAGE:
@@ -1679,6 +1816,12 @@ static void handle_key(int c)
     }
 }
 
+static void stop_motion_reports(void)
+{
+    fputs("\033[?1002l", stdout);
+    fflush(stdout);
+}
+
 static int start_screen(void)
 {
     setlocale(LC_CTYPE, ""); /* so that UTF-8 strings display */
@@ -1691,9 +1834,17 @@ static int start_screen(void)
     set_escdelay(50);
     curs_set(0);
     timeout(100);
-    /* presses only, so that a click acts at once */
-    mousemask(BUTTON1_PRESSED | BUTTON4_PRESSED | BUTTON5_PRESSED, NULL);
+    /* presses rather than clicks, so that they act at once */
+    mmask_t mouse = mousemask(BUTTON1_PRESSED | BUTTON1_RELEASED |
+                                  BUTTON4_PRESSED | BUTTON5_PRESSED |
+                                  REPORT_MOUSE_POSITION,
+                              NULL);
     mouseinterval(0);
+    if (mouse) { /* terminfo entries rarely ask for dragging themselves */
+        fputs("\033[?1002h", stdout);
+        fflush(stdout);
+        atexit(stop_motion_reports);
+    }
     if (has_colors()) {
         start_color();
         use_default_colors();
