@@ -1439,12 +1439,27 @@ static int open_target(struct target *t, pid_t pid, char *err, size_t errlen)
     return -1;
 }
 
+static void pid_reused(char *err, size_t errlen, pid_t pid)
+{
+    snprintf(err, errlen, "process exited; pid %d is now another process",
+             (int)pid);
+}
+
 static void reload(void)
 {
     if (tg.copy) {
         struct target next;
         char err[320];
-        if (capture(&next, tg.pid, err, sizeof err) != 0) {
+        int rc = -1;
+        if (target_replaced(tg.pid, tg.started)) {
+            pid_reused(err, sizeof err, tg.pid); /* leave it be */
+        } else if ((rc = capture(&next, tg.pid, err, sizeof err)) == 0 &&
+                   next.started != tg.started) { /* changed just now */
+            pid_reused(err, sizeof err, tg.pid);
+            target_detach(&next);
+            rc = -1;
+        }
+        if (rc != 0) {
             snprintf(ui.msg, sizeof ui.msg, "kept old snapshot: %.130s", err);
             return;
         }
@@ -1490,6 +1505,7 @@ static void start_viewing(void)
 static void choose_process(void)
 {
     pid_t previous = tg.pid, selected = previous;
+    uint64_t started = tg.started;
     char err[320] = "";
 
     /* never keep one process stopped while the user browses for another */
@@ -1504,8 +1520,17 @@ static void choose_process(void)
         if (pid < 0) { /* cancelled */
             if (!stop_mode)
                 return; /* the old snapshot is untouched */
+            if (target_replaced(previous, started)) {
+                pid_reused(err, sizeof err, previous);
+                continue;
+            }
             if (open_target(&tg, previous, err, sizeof err) != 0)
                 continue;
+            if (tg.started != started) { /* changed just now */
+                pid_reused(err, sizeof err, previous);
+                target_detach(&tg);
+                continue;
+            }
             strview_stale();
             sym_maps_changed();
             refresh_state();

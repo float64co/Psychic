@@ -363,6 +363,7 @@ int snapshot_take(struct target *t, pid_t pid,
     if (threads && maps && live.nmaps)
         memcpy(maps, live.maps, live.nmaps * sizeof *maps);
     t->pid = live.pid;
+    t->started = live.started;
     memcpy(t->comm, live.comm, sizeof t->comm);
     t->nthreads = t->capthreads = live.nthreads;
     t->nmaps = t->capmaps = live.nmaps;

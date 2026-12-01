@@ -30,6 +30,7 @@ struct mapping {
 struct target {
     pid_t pid;
     char comm[64];
+    uint64_t started; /* tells apart processes that reuse a pid */
 
     struct thread *threads;
     size_t nthreads, capthreads;
@@ -48,6 +49,9 @@ struct target {
 
 int  target_attach(struct target *t, pid_t pid, char *err, size_t errlen);
 void target_detach(struct target *t);
+/* Nonzero if pid now belongs to a process other than the one that started at
+ * the given time. Zero if it is the same one, or there is none. */
+int  target_replaced(pid_t pid, uint64_t started);
 
 void target_poll(struct target *t);     /* process pending wait events */
 void target_pause(struct target *t);

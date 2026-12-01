@@ -269,6 +269,47 @@ static int seize_new_threads(struct target *t)
     return added;
 }
 
+/* State, thread count and start time, from /proc/PID/stat. */
+static int process_stat(pid_t pid, char *state, long *threads,
+                        uint64_t *started)
+{
+    char path[64], line[1024];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    size_t n = fread(line, 1, sizeof line - 1, f);
+    fclose(f);
+    line[n] = '\0';
+    /* the name before these may itself hold spaces and parentheses */
+    const char *p = strrchr(line, ')');
+    if (!p || sscanf(p + 1,
+                     " %c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u "
+                     "%*d %*d %*d %*d %ld %*d %" SCNu64,
+                     state, threads, started) != 3)
+        return -1;
+    return 0;
+}
+
+int target_replaced(pid_t pid, uint64_t started)
+{
+    char state;
+    long threads;
+    uint64_t now;
+    return process_stat(pid, &state, &threads, &now) == 0 && now != started;
+}
+
+/* Exited, but not yet reaped. A main thread that has exited ahead of the
+ * others looks the same except for the thread count. */
+static int is_zombie(pid_t pid)
+{
+    char state;
+    long threads;
+    uint64_t started;
+    return process_stat(pid, &state, &threads, &started) == 0 &&
+           (state == 'Z' || state == 'X') && threads <= 1;
+}
+
 /* If given a thread id, attach to the whole process it belongs to. */
 static pid_t thread_group_of(pid_t pid)
 {
@@ -303,6 +344,10 @@ int target_attach(struct target *t, pid_t pid, char *err, size_t errlen)
     /* Repeat until a pass finds nothing new, to catch racing thread creation. */
     for (int pass = 0; pass < 8; pass++) {
         int n = seize_new_threads(t);
+        if (n < 0 && is_zombie(tgid)) {
+            snprintf(err, errlen, "process %d has exited (zombie)", (int)tgid);
+            return -1;
+        }
         if (n < 0) {
             snprintf(err, errlen, "cannot attach to %d: %s%s", (int)tgid,
                      strerror(errno),
@@ -321,6 +366,10 @@ int target_attach(struct target *t, pid_t pid, char *err, size_t errlen)
         snprintf(err, errlen, "process %d exited during attach", (int)tgid);
         return -1;
     }
+
+    char state;
+    long threads;
+    process_stat(tgid, &state, &threads, &t->started);
 
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/comm", (int)tgid);

@@ -148,6 +148,52 @@ static void test_snapshot(void)
     reap(c);
 }
 
+static void test_process_identity(void)
+{
+    puts("process identity");
+    struct child c = spawn("t_spin");
+    struct target t;
+    if (take(&t, c.pid) == 0) {
+        CHECK(t.started != 0, "no start time");
+        CHECK(!target_replaced(c.pid, t.started), "same process");
+        CHECK(target_replaced(c.pid, t.started + 1), "another start time");
+        target_detach(&t);
+    }
+    reap(c);
+    CHECK(!target_replaced(c.pid, 1), "no process at all");
+
+    /* A zombie has to be someone else's child, or we would reap it. */
+    int fd[2];
+    if (pipe(fd) != 0) {
+        perror("pipe");
+        exit(2);
+    }
+    pid_t parent = fork();
+    if (parent == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        pid_t pid = fork();
+        if (pid == 0)
+            _exit(0);
+        siginfo_t si;
+        waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT);
+        if (write(fd[1], &pid, sizeof pid) == sizeof pid)
+            pause();
+        _exit(0);
+    }
+    close(fd[1]);
+    pid_t zombie = 0;
+    if (read(fd[0], &zombie, sizeof zombie) == sizeof zombie) {
+        char err[320] = "";
+        CHECK(snapshot_take(&t, zombie, &never_cancel, err, sizeof err) != 0,
+              "snapshot of a zombie");
+        CHECK(strstr(err, "has exited"), "zombie: %s", err);
+    } else {
+        CHECK(0, "no zombie");
+    }
+    close(fd[0]);
+    reap((struct child){ parent, 0 });
+}
+
 static void test_stop_mode(void)
 {
     puts("stop mode");
@@ -898,6 +944,7 @@ int main(int argc, char **argv)
     alarm(120); /* a hang is a failure */
 
     test_snapshot();
+    test_process_identity();
     test_stop_mode();
     test_fpregs();
     test_strings();
